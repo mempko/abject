@@ -305,13 +305,17 @@ which lists it in `listLayoutIssues`.
 
 ### Text and markdown
 
-- **`markdown.ts`**: markdown parser into blocks and spans with source offsets
-  (for selection).
-- **`rich-text-layout.ts`**: multi-font word wrap of parsed markdown into
-  positioned runs.
+- **`markdown.ts`**: markdown parser into blocks and spans (including inline
+  `$...$` / `\(...\)` and display `$$...$$` / `\[...\]` LaTeX math) with source
+  offsets (for selection).
+- **`latex-math.ts`**: MathJax TeX-to-SVG-to-canvas-command renderer for inline
+  and display LaTeX math (LRU cache, theme color recoloring, deterministic raw
+  source fallback on TeX errors).
+- **`rich-text-layout.ts`**: multi-font word wrap of parsed markdown (and
+  baseline-aligned / centered LaTeX math runs) into positioned runs.
 - **`markdown-render.ts`**: `renderRichTextCommands`, the one place laid-out
-  markdown becomes draw commands (labels, markdown widgets, text input
-  preview, the canvas `markdown` command).
+  markdown and LaTeX math become draw commands (labels, markdown widgets, text
+  input preview, the canvas `markdown` command).
 - **`markdown-image-resolver.ts`**: turns image sources into drawable data
   URIs (`data:` as is, `abject://<typeId>/<path>` through that FileSystem,
   http(s) fetched server-side) and caches them. AudioOutput and VideoWidget

@@ -166,10 +166,13 @@ export class LabelWidget extends WidgetAbject {
     // Walk runs to find the clicked run and character offset within it
     let runX = textPadding + targetLine.indent;
     for (const run of targetLine.runs) {
-      if (run.text.length === 0) continue;
+      if (run.text.length === 0 && !run.math?.ok) continue;
       if (clickX - ox < runX + run.width || run === targetLine.runs[targetLine.runs.length - 1]) {
         // Click is within this run (or past the last run)
         const localX = clickX - ox - runX;
+        if (run.math?.ok) {
+          return localX < run.width / 2 ? run.sourceStart : run.sourceEnd;
+        }
         const col = await this.colFromX(Math.max(0, localX), run.text, surfaceId, run.font);
         return Math.min(run.sourceStart + col, run.sourceEnd);
       }
@@ -644,7 +647,7 @@ export class LabelWidget extends WidgetAbject {
       if (localY < line.y || localY >= line.y + line.height) continue;
       let runX = textPadding + line.indent;
       for (const run of line.runs) {
-        if (run.text.length === 0) continue;
+        if (run.text.length === 0 && !run.math?.ok) continue;
         if (clickX >= runX && clickX < runX + run.width) {
           return run;
         }

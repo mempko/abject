@@ -7,8 +7,9 @@
 
 import type { ParsedMarkdown, MarkdownBlock, TextSpan, SpanStyle, BlockType } from './markdown.js';
 import { parseInline } from './markdown.js';
-import type { ThemeData } from './widget-types.js';
+import type { ThemeData, MathRunData } from './widget-types.js';
 import { fontStacks } from './widget-types.js';
+import { renderLatexMath } from './latex-math.js';
 import { wrapText } from './word-wrap.js';
 
 // ── Types ──────────────────────────────────────────────────────────────
@@ -25,6 +26,10 @@ export interface StyledRun {
   width: number;
   sourceStart: number;
   sourceEnd: number;
+  /** Present for LaTeX math runs (inline or display). Atomic during wrapping and hit-testing. */
+  math?: MathRunData;
+  /** Font size in px used to render `math`, so the renderer hits the exact LRU cache entry. */
+  mathFontSize?: number;
 }
 
 export interface LayoutLine {
@@ -33,6 +38,8 @@ export interface LayoutLine {
   y: number;
   /** Line height in pixels. */
   height: number;
+  /** Baseline offset in pixels from the top of the line (defaults to height * 0.7 when omitted). */
+  baseline?: number;
   /** Left indent in pixels (for bullets, blockquotes). */
   indent: number;
   blockType: BlockType;
@@ -113,6 +120,74 @@ interface WordSegment {
   sourceStart: number;
   sourceEnd: number;
   isWhitespace: boolean;
+  math?: MathRunData;
+  mathFontSize?: number;
+}
+
+// ── Math Helpers ───────────────────────────────────────────────────────
+
+function buildMathRunData(tex: string, display: boolean, raw: string, fontSize: number): MathRunData {
+  const rendered = renderLatexMath(tex, { display, fontSize });
+  if (rendered.ok) {
+    return {
+      tex,
+      display,
+      raw,
+      width: rendered.width,
+      height: rendered.height,
+      ascent: rendered.ascent,
+      descent: rendered.descent,
+      ok: true,
+    };
+  }
+  return {
+    tex,
+    display,
+    raw,
+    width: 0,
+    height: 0,
+    ascent: 0,
+    descent: 0,
+    ok: false,
+    error: rendered.error,
+  };
+}
+
+function scaleMathRunData(math: MathRunData, maxWidth: number): MathRunData {
+  if (!math.ok || maxWidth <= 0 || math.width <= maxWidth) return math;
+  const fitScale = maxWidth / math.width;
+  return {
+    ...math,
+    width: math.width * fitScale,
+    height: math.height * fitScale,
+    ascent: math.ascent * fitScale,
+    descent: math.descent * fitScale,
+  };
+}
+
+function computeLineMetrics(
+  runs: StyledRun[],
+  baseLineHeight: number,
+): { height: number; baseline?: number } {
+  const baseAscent = baseLineHeight * 0.7;
+  const baseDescent = baseLineHeight - baseAscent;
+  let maxAscent = baseAscent;
+  let maxDescent = baseDescent;
+  let hasMath = false;
+
+  for (const run of runs) {
+    if (run.math?.ok) {
+      hasMath = true;
+      maxAscent = Math.max(maxAscent, run.math.ascent + 2);
+      maxDescent = Math.max(maxDescent, run.math.descent + 2);
+    }
+  }
+
+  if (!hasMath) {
+    return { height: baseLineHeight };
+  }
+  const height = Math.max(baseLineHeight, Math.ceil(maxAscent + maxDescent));
+  return { height, baseline: maxAscent };
 }
 
 /**
@@ -221,6 +296,14 @@ export async function layoutRichText(
       continue;
     }
 
+    if (block.type === 'math') {
+      y += 4; // top padding
+      await layoutMathBlock(block, lines, y, maxWidth, baseFontSize, baseFill, theme, measureFn);
+      y = lines.length > 0 ? lines[lines.length - 1].y + lines[lines.length - 1].height : y;
+      y += 4; // bottom padding
+      continue;
+    }
+
     const headingScale = block.type === 'heading'
       ? (block.level === 1 ? 1.4 : block.level === 2 ? 1.25 : 1.1)
       : 1;
@@ -249,6 +332,25 @@ export async function layoutRichText(
     }
 
     for (const span of block.spans) {
+      if (span.style === 'math' && span.math) {
+        const mathFontSize = Math.round(baseFontSize * headingScale);
+        const raw = span.math.raw || span.text;
+        const mathData = buildMathRunData(span.math.tex, span.math.display, raw, mathFontSize);
+        const font = buildFontForStyle(mathData.ok ? 'normal' : 'code', baseFontSize, headingScale, isHeadingBold, theme);
+        const fill = mathData.ok ? (span.href ? theme.linkColor : blockFill) : theme.accent;
+        segments.push({
+          text: raw,
+          font,
+          fill,
+          href: span.href,
+          sourceStart: span.sourceStart,
+          sourceEnd: span.sourceEnd,
+          isWhitespace: false,
+          math: mathData,
+          mathFontSize,
+        });
+        continue;
+      }
       const font = buildFontForStyle(span.style, baseFontSize, headingScale, isHeadingBold, theme);
       const fill = fillForStyle(span.style, blockFill, theme);
       const segs = splitIntoSegments(span.text, font, fill, span.href, span.sourceStart, span.sourceEnd);
@@ -311,6 +413,87 @@ function computeImageDims(
     height = maxImageHeight;
   }
   return { width, height };
+}
+
+async function layoutMathBlock(
+  block: MarkdownBlock,
+  lines: LayoutLine[],
+  startY: number,
+  maxWidth: number,
+  baseFontSize: number,
+  baseFill: string,
+  theme: ThemeData,
+  measureFn: MeasureFn,
+): Promise<void> {
+  const mathInfo = block.math;
+  const raw = mathInfo?.raw ?? block.spans[0]?.text ?? '';
+  const tex = mathInfo?.tex ?? raw;
+  const mathData = buildMathRunData(tex, true, raw, baseFontSize);
+
+  if (mathData.ok) {
+    const fitted = scaleMathRunData(mathData, maxWidth);
+    const indent = maxWidth > 0 ? Math.max(0, Math.floor((maxWidth - fitted.width) / 2)) : 0;
+    const minLineHeight = baseFontSize + 4;
+    const lineHeight = Math.max(minLineHeight, Math.ceil(fitted.height + 4));
+    const topPad = (lineHeight - fitted.height) / 2;
+    const baseline = topPad + fitted.ascent;
+    const font = buildFontForStyle('normal', baseFontSize, 1, false, theme);
+
+    lines.push({
+      runs: [{
+        text: raw,
+        font,
+        fill: baseFill,
+        width: fitted.width,
+        sourceStart: block.sourceStart,
+        sourceEnd: block.sourceEnd,
+        math: fitted,
+        mathFontSize: baseFontSize,
+      }],
+      y: startY,
+      height: lineHeight,
+      baseline,
+      indent,
+      blockType: 'math',
+      blockStart: true,
+    });
+    return;
+  }
+
+  // Invalid LaTeX fallback: display wrapped raw LaTeX text.
+  const fallbackFontSize = baseFontSize - 1;
+  const lineHeight = fallbackFontSize + 4;
+  const font = `${fallbackFontSize}px ${fontStacks(theme).mono}`;
+  const fill = theme.accent;
+  const availWidth = Math.max(1, maxWidth - 8);
+  const rawLines = raw.split('\n');
+  let y = startY;
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const wrapped = await wrapText(rawLines[i], availWidth, (t) => measureFn(t, font));
+    for (let j = 0; j < wrapped.length; j++) {
+      const text = wrapped[j];
+      const width = text.length > 0 ? await measureFn(text, font) : 0;
+      lines.push({
+        runs: [{
+          text,
+          font,
+          fill,
+          width,
+          sourceStart: block.sourceStart,
+          sourceEnd: block.sourceEnd,
+          math: mathData,
+          mathFontSize: baseFontSize,
+        }],
+        y,
+        height: lineHeight,
+        indent: 4,
+        blockType: 'math',
+        blockStart: i === 0 && j === 0,
+      });
+      y += lineHeight;
+    }
+  }
 }
 
 async function layoutCodeBlock(
@@ -428,12 +611,14 @@ async function layoutTable(
   const INDENT_PX = 8;
   const MIN_COL_CHARS = 8;
 
-  // Parse each cell's inline markdown so **text** becomes a bold span etc.
-  const rowsSpans: TextSpan[][][] = rows.map(row =>
+  // Parse each cell's inline markdown so **text** and $math$ become styled spans.
+  const rowsSpans: TextSpan[][][] = block.cellSpans ?? rows.map(row =>
     row.map(cell => parseInline(cell, 0)),
   );
   const plainCellText = (cellSpans: TextSpan[]): string =>
     cellSpans.map(s => s.text).join('');
+  const cellHasMath = (cellSpans: TextSpan[]): boolean =>
+    cellSpans.some(s => s.style === 'math' && s.math !== undefined);
 
   const colCount = Math.max(...rowsSpans.map(r => r.length));
 
@@ -441,16 +626,32 @@ async function layoutTable(
   // in character columns.
   const probeFont = tableFontForSpan('normal', codeFontSize, false, theme);
   const charPixelWidth = Math.max(1, await measureFn('M', probeFont));
+  const sepPixelWidth = await measureFn(COL_SEPARATOR, probeFont);
   const budgetChars = Math.max(
     MIN_COL_CHARS * colCount + SEPARATOR_CHARS * (colCount - 1),
     Math.floor((maxWidth - INDENT_PX) / charPixelWidth),
   );
 
+  const cellCharEstimate = (cellSpans: TextSpan[]): number => {
+    if (!cellHasMath(cellSpans)) return plainCellText(cellSpans).length;
+    let total = 0;
+    for (const s of cellSpans) {
+      if (s.style === 'math' && s.math) {
+        const raw = s.math.raw || s.text;
+        const m = buildMathRunData(s.math.tex, s.math.display, raw, codeFontSize);
+        total += m.ok ? Math.ceil(m.width / charPixelWidth) : raw.length;
+      } else {
+        total += s.text.length;
+      }
+    }
+    return total;
+  };
+
   // Natural (widest) column widths in chars.
   const naturalWidths: number[] = new Array(colCount).fill(0);
   for (const rowSpans of rowsSpans) {
     for (let c = 0; c < rowSpans.length; c++) {
-      naturalWidths[c] = Math.max(naturalWidths[c], plainCellText(rowSpans[c]).length);
+      naturalWidths[c] = Math.max(naturalWidths[c], cellCharEstimate(rowSpans[c]));
     }
   }
 
@@ -490,18 +691,113 @@ async function layoutTable(
     const isHeader = ri === 0;
     const baseFill = isHeader ? headerFill : defaultFill;
 
-    // Pre-wrap each cell to its column's char width. One-line cells
-    // retain styled runs; multi-line cells fall back to plain wrapped text.
-    const cellWraps: { kind: 'styled'; runs: StyledRun[]; plainLen: number }[]
-      | { kind: 'plain'; lines: string[] }[] = [] as never;
-    type WrapResult = { styled: StyledRun[]; plainLen: number } | { plain: string[] };
+    // Pre-wrap each cell to its column's width. Cells with math keep atomic
+    // math runs; one-line cells retain styled runs; multi-line text cells wrap plainly.
+    type MathCellLine = { runs: StyledRun[]; widthPx: number };
+    type WrapResult =
+      | { styled: StyledRun[]; plainLen: number }
+      | { plain: string[] }
+      | { mathLines: MathCellLine[] };
     const wraps: WrapResult[] = [];
 
     for (let c = 0; c < rowSpans.length; c++) {
       const cellSpans = rowSpans[c];
       const colW = colWidths[c] ?? 0;
+      const colPx = Math.max(charPixelWidth, colW * charPixelWidth);
 
-      if (fitsOnOneLine(cellSpans, c)) {
+      if (cellHasMath(cellSpans)) {
+        const mathLines: MathCellLine[] = [];
+        let curRuns: StyledRun[] = [];
+        let curPx = 0;
+        const flushCellLine = () => {
+          while (
+            curRuns.length > 0 &&
+            !curRuns[curRuns.length - 1].math &&
+            curRuns[curRuns.length - 1].text.trim() === ''
+          ) {
+            const popped = curRuns.pop()!;
+            curPx = Math.max(0, curPx - popped.width);
+          }
+          mathLines.push({ runs: curRuns, widthPx: curPx });
+          curRuns = [];
+          curPx = 0;
+        };
+
+        for (const span of cellSpans) {
+          if (span.style === 'math' && span.math) {
+            const raw = span.math.raw || span.text;
+            const mathData = buildMathRunData(span.math.tex, span.math.display, raw, codeFontSize);
+            const font = tableFontForSpan(mathData.ok ? 'normal' : 'code', codeFontSize, isHeader, theme);
+            const fill = mathData.ok ? (span.href ? theme.linkColor : baseFill) : theme.accent;
+            if (mathData.ok) {
+              const fitted = scaleMathRunData(mathData, colPx);
+              if (curRuns.length > 0 && curPx + fitted.width > colPx) {
+                flushCellLine();
+              }
+              curRuns.push({
+                text: raw,
+                font,
+                fill,
+                href: span.href,
+                width: fitted.width,
+                sourceStart: block.sourceStart,
+                sourceEnd: block.sourceEnd,
+                math: fitted,
+                mathFontSize: codeFontSize,
+              });
+              curPx += fitted.width;
+            } else {
+              const fallbackWidth = await measureFn(raw, font);
+              if (curRuns.length > 0 && curPx + fallbackWidth > colPx) {
+                flushCellLine();
+              }
+              curRuns.push({
+                text: raw,
+                font,
+                fill,
+                href: span.href,
+                width: fallbackWidth,
+                sourceStart: block.sourceStart,
+                sourceEnd: block.sourceEnd,
+                math: mathData,
+                mathFontSize: codeFontSize,
+              });
+              curPx += fallbackWidth;
+            }
+            continue;
+          }
+          if (span.text.length === 0) continue;
+          const font = tableFontForSpan(span.style, codeFontSize, isHeader, theme);
+          const fill = span.style === 'link'
+            ? theme.linkColor
+            : span.style === 'code'
+              ? theme.accent
+              : baseFill;
+          const segs = splitIntoSegments(span.text, font, fill, span.href, block.sourceStart, block.sourceEnd);
+          for (const seg of segs) {
+            if (seg.isWhitespace && curRuns.length === 0) continue;
+            const w = await measureFn(seg.text, seg.font);
+            if (curRuns.length > 0 && curPx + w > colPx) {
+              flushCellLine();
+              if (seg.isWhitespace) continue;
+            }
+            curRuns.push({
+              text: seg.text,
+              font: seg.font,
+              fill: seg.fill,
+              href: seg.href,
+              width: w,
+              sourceStart: block.sourceStart,
+              sourceEnd: block.sourceEnd,
+            });
+            curPx += w;
+          }
+        }
+        if (curRuns.length > 0 || mathLines.length === 0) {
+          flushCellLine();
+        }
+        wraps.push({ mathLines });
+      } else if (fitsOnOneLine(cellSpans, c)) {
         const runs: StyledRun[] = [];
         for (const span of cellSpans) {
           if (span.text.length === 0) continue;
@@ -531,7 +827,7 @@ async function layoutTable(
     // Row height = tallest wrapped cell.
     const rowLineCount = Math.max(
       1,
-      ...wraps.map(w => 'plain' in w ? w.plain.length : 1),
+      ...wraps.map(w => 'plain' in w ? w.plain.length : 'mathLines' in w ? w.mathLines.length : 1),
     );
 
     for (let li = 0; li < rowLineCount; li++) {
@@ -541,6 +837,32 @@ async function layoutTable(
         const wrap = wraps[c];
         const colW = colWidths[c] ?? 0;
         const isLastCol = c === wraps.length - 1;
+
+        if ('mathLines' in wrap) {
+          const cellLine = wrap.mathLines[li];
+          let usedPx = 0;
+          if (cellLine) {
+            for (const run of cellLine.runs) lineRuns.push(run);
+            usedPx = cellLine.widthPx;
+          }
+          const colPx = colW * charPixelWidth;
+          const padPx = Math.max(0, colPx - usedPx);
+          const totalPadPx = padPx + (isLastCol ? 0 : sepPixelWidth);
+          if (totalPadPx > 0) {
+            const padSpaces = Math.max(0, Math.round(padPx / charPixelWidth));
+            const trailing = ' '.repeat(padSpaces) + (isLastCol ? '' : COL_SEPARATOR);
+            const font = tableFontForSpan('normal', codeFontSize, isHeader, theme);
+            lineRuns.push({
+              text: trailing.length > 0 ? trailing : ' ',
+              font,
+              fill: baseFill,
+              width: totalPadPx,
+              sourceStart: block.sourceStart,
+              sourceEnd: block.sourceEnd,
+            });
+          }
+          continue;
+        }
 
         let visibleLen = 0;
 
@@ -586,15 +908,17 @@ async function layoutTable(
         }
       }
 
+      const metrics = computeLineMetrics(lineRuns, lineHeight);
       lines.push({
         runs: lineRuns,
         y,
-        height: lineHeight,
+        height: metrics.height,
+        ...(metrics.baseline !== undefined ? { baseline: metrics.baseline } : {}),
         indent: INDENT_PX,
         blockType: 'table',
         blockStart: li === 0 && ri === 0,
       });
-      y += lineHeight;
+      y += metrics.height;
     }
   }
 }
@@ -618,15 +942,23 @@ async function wrapSegments(
   let isFirstLine = true;
 
   const emitLine = () => {
-    // Trim trailing whitespace runs
-    while (currentRuns.length > 0 && currentRuns[currentRuns.length - 1].text.trim() === '') {
+    // Trim trailing whitespace runs (never trim atomic math runs)
+    while (
+      currentRuns.length > 0 &&
+      !currentRuns[currentRuns.length - 1].math &&
+      currentRuns[currentRuns.length - 1].text.trim() === ''
+    ) {
       currentRuns.pop();
     }
+    let advance = lineHeight;
     if (currentRuns.length > 0) {
+      const metrics = computeLineMetrics(currentRuns, lineHeight);
+      advance = metrics.height;
       lines.push({
         runs: currentRuns,
         y,
-        height: lineHeight,
+        height: metrics.height,
+        ...(metrics.baseline !== undefined ? { baseline: metrics.baseline } : {}),
         indent,
         blockType,
         blockStart: isFirstLine,
@@ -635,9 +967,21 @@ async function wrapSegments(
     }
     currentRuns = [];
     currentWidth = 0;
-    y += lineHeight;
+    y += advance;
     isFirstLine = false;
   };
+
+  const makeRun = (seg: WordSegment, width: number, math?: MathRunData): StyledRun => ({
+    text: seg.text,
+    font: seg.font,
+    fill: seg.fill,
+    href: seg.href,
+    width,
+    sourceStart: seg.sourceStart,
+    sourceEnd: seg.sourceEnd,
+    ...(math ? { math } : {}),
+    ...(seg.mathFontSize !== undefined ? { mathFontSize: seg.mathFontSize } : {}),
+  });
 
   for (const seg of segments) {
     if (seg.isWhitespace) {
@@ -648,53 +992,41 @@ async function wrapSegments(
         emitLine();
         continue; // drop whitespace at line break
       }
-      currentRuns.push({
-        text: seg.text,
-        font: seg.font,
-        fill: seg.fill,
-        href: seg.href,
-        width: w,
-        sourceStart: seg.sourceStart,
-        sourceEnd: seg.sourceEnd,
-      });
+      currentRuns.push(makeRun(seg, w));
       currentWidth += w;
       continue;
     }
 
-    const w = await measureFn(seg.text, seg.font);
+    const w = seg.math?.ok ? seg.math.width : await measureFn(seg.text, seg.font);
 
     if (currentWidth + w <= maxWidth) {
-      currentRuns.push({
-        text: seg.text,
-        font: seg.font,
-        fill: seg.fill,
-        href: seg.href,
-        width: w,
-        sourceStart: seg.sourceStart,
-        sourceEnd: seg.sourceEnd,
-      });
+      currentRuns.push(makeRun(seg, w, seg.math));
       currentWidth += w;
     } else if (currentRuns.length === 0) {
-      // Single word wider than line: character-level break
-      await charBreakRun(seg, maxWidth, measureFn, lines, y, lineHeight, indent, blockType, isFirstLine, quoteBorder);
-      y = lines.length > 0 ? lines[lines.length - 1].y + lines[lines.length - 1].height : y;
-      isFirstLine = false;
+      if (seg.math?.ok) {
+        // Atomic math run wider than the line: scale uniformly to fit maxWidth.
+        const fitted = scaleMathRunData(seg.math, maxWidth);
+        currentRuns.push(makeRun(seg, fitted.width, fitted));
+        emitLine();
+      } else {
+        // Single word wider than line: character-level break
+        await charBreakRun(seg, maxWidth, measureFn, lines, y, lineHeight, indent, blockType, isFirstLine, quoteBorder);
+        y = lines.length > 0 ? lines[lines.length - 1].y + lines[lines.length - 1].height : y;
+        isFirstLine = false;
+      }
     } else {
       // Line is full: emit and retry this segment
       emitLine();
       // Re-process this segment on the new line
-      const w2 = await measureFn(seg.text, seg.font);
+      const w2 = seg.math?.ok ? seg.math.width : await measureFn(seg.text, seg.font);
       if (w2 <= maxWidth) {
-        currentRuns.push({
-          text: seg.text,
-          font: seg.font,
-          fill: seg.fill,
-          href: seg.href,
-          width: w2,
-          sourceStart: seg.sourceStart,
-          sourceEnd: seg.sourceEnd,
-        });
+        currentRuns.push(makeRun(seg, w2, seg.math));
         currentWidth = w2;
+      } else if (seg.math?.ok) {
+        // Atomic math run still wider than line: scale uniformly to fit maxWidth.
+        const fitted = scaleMathRunData(seg.math, maxWidth);
+        currentRuns.push(makeRun(seg, fitted.width, fitted));
+        emitLine();
       } else {
         // Still too wide: character-level break
         await charBreakRun(seg, maxWidth, measureFn, lines, y, lineHeight, indent, blockType, isFirstLine, quoteBorder);
@@ -740,6 +1072,8 @@ async function charBreakRun(
           width: charWidth,
           sourceStart: seg.sourceStart,
           sourceEnd: seg.sourceEnd,
+          ...(seg.math ? { math: seg.math } : {}),
+          ...(seg.mathFontSize !== undefined ? { mathFontSize: seg.mathFontSize } : {}),
         }],
         y,
         height: lineHeight,
@@ -768,6 +1102,8 @@ async function charBreakRun(
         width: charWidth,
         sourceStart: seg.sourceStart,
         sourceEnd: seg.sourceEnd,
+        ...(seg.math ? { math: seg.math } : {}),
+        ...(seg.mathFontSize !== undefined ? { mathFontSize: seg.mathFontSize } : {}),
       }],
       y,
       height: lineHeight,

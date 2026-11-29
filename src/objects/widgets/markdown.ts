@@ -1,27 +1,32 @@
 /**
  * Lightweight markdown parser for Canvas-based text rendering.
  *
- * Parses markdown into blocks (paragraphs, headings, bullets, code blocks,
- * blockquotes) containing inline spans (normal, bold, italic, code, links).
- * Tracks source offsets for each span so selection can map back to the
- * original text.
+ * Pure TypeScript (no UI or MathJax runtime imports) so it remains safe for
+ * headless bundles. Parses markdown into blocks (paragraphs, headings, bullets,
+ * code blocks, blockquotes, tables, images, display math) containing inline
+ * spans (normal, bold, italic, code, links, math). Tracks exact source offsets
+ * for each span so selection and copy map back to the original markdown/LaTeX.
  */
+
+import type { MathBlockData, MathSpanData } from './widget-types.js';
 
 // ── Types ──────────────────────────────────────────────────────────────
 
-export type SpanStyle = 'normal' | 'bold' | 'italic' | 'bold-italic' | 'code' | 'link';
+export type SpanStyle = 'normal' | 'bold' | 'italic' | 'bold-italic' | 'code' | 'link' | 'math';
 
 export interface TextSpan {
   text: string;
   style: SpanStyle;
   href?: string;
+  /** LaTeX math metadata when style === 'math'. */
+  math?: MathSpanData;
   /** Start offset in the original markdown source. */
   sourceStart: number;
   /** End offset in the original markdown source. */
   sourceEnd: number;
 }
 
-export type BlockType = 'paragraph' | 'heading' | 'bullet' | 'code-block' | 'blockquote' | 'table' | 'image';
+export type BlockType = 'paragraph' | 'heading' | 'bullet' | 'code-block' | 'blockquote' | 'table' | 'image' | 'math';
 
 export interface MarkdownBlock {
   type: BlockType;
@@ -38,6 +43,10 @@ export interface MarkdownBlock {
   language?: string;
   /** Table cells: rows of cell strings (for type 'table'). */
   cells?: string[][];
+  /** Parsed inline spans for each table cell, parallel to `cells` (for type 'table'). */
+  cellSpans?: TextSpan[][][];
+  /** Display-math payload for standalone math blocks (type === 'math'). */
+  math?: MathBlockData;
   /** Image source URL (http(s) or data: URI) for type 'image'. */
   imageUrl?: string;
   /** Alt text for type 'image'. */
@@ -55,11 +64,125 @@ export interface ParsedMarkdown {
   sourceText: string;
 }
 
+// ── Math & Delimiter Helpers ───────────────────────────────────────────
+
+function isAsciiWhitespace(ch: string | undefined): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+}
+
+function isAsciiDigit(ch: string | undefined): boolean {
+  return ch !== undefined && ch >= '0' && ch <= '9';
+}
+
+/** Returns true if the character at `index` is preceded by an odd number of backslashes. */
+function isEscaped(text: string, index: number): boolean {
+  let backslashes = 0;
+  for (let k = index - 1; k >= 0 && text[k] === '\\'; k--) {
+    backslashes++;
+  }
+  return (backslashes & 1) === 1;
+}
+
+/**
+ * Find the closing backtick fence matching an opening run starting at `start`.
+ * Supports both single-backtick `` `code` `` and multi-backtick fences.
+ */
+function findClosingBackticks(text: string, start: number): { fenceLen: number; closeIdx: number } | null {
+  let fenceLen = 0;
+  while (start + fenceLen < text.length && text[start + fenceLen] === '`') {
+    fenceLen++;
+  }
+  let pos = start + fenceLen;
+  while (pos < text.length) {
+    const idx = text.indexOf('`', pos);
+    if (idx === -1) return null;
+    let runLen = 0;
+    while (idx + runLen < text.length && text[idx + runLen] === '`') {
+      runLen++;
+    }
+    if (runLen === fenceLen) {
+      return { fenceLen, closeIdx: idx };
+    }
+    pos = idx + runLen;
+  }
+  return null;
+}
+
+/**
+ * Find the next unescaped occurrence of a 2-character delimiter (such as `$$`,
+ * `\)`, or `\]`) starting at `start`, stopping at `limit` (default `text.length`).
+ * Aborts on blank lines (`\n\n`) when `stopAtBlankLine` is true.
+ */
+function findUnescapedPair(
+  text: string,
+  delim: string,
+  start: number,
+  limit = text.length,
+  stopAtBlankLine = false,
+): number {
+  const d0 = delim[0];
+  const d1 = delim[1];
+  for (let j = start; j + 1 < limit; j++) {
+    if (stopAtBlankLine && text[j] === '\n' && text[j + 1] === '\n') {
+      return -1;
+    }
+    if (text[j] === d0 && text[j + 1] === d1 && !isEscaped(text, j)) {
+      return j;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Find the closing `$` for an inline math span opened at `openIdx`.
+ * Applies Pandoc/GitHub currency guards:
+ * - opening `$` cannot be followed by whitespace,
+ * - closing `$` cannot be preceded by whitespace,
+ * - closing `$` cannot be followed by an ASCII digit (`$5 and $10`, `$5-$10`),
+ * - escaped `\$` inside math is ignored,
+ * - any unescaped `$` that fails the closing check (or `$$`) aborts the match
+ *   so an unmatched currency `$5` never swallows a later `$x$`.
+ */
+function findClosingSingleDollar(text: string, openIdx: number, limit = text.length): number {
+  if (openIdx + 1 >= limit) return -1;
+  if (isAsciiWhitespace(text[openIdx + 1])) return -1;
+
+  for (let j = openIdx + 1; j < limit; j++) {
+    const ch = text[j];
+    if (ch === '\n' && j + 1 < limit && text[j + 1] === '\n') {
+      return -1;
+    }
+    if (ch === '\\') {
+      // Skip the escaped character so \$ inside math does not close it,
+      // while \\$ advances past both backslashes and sees the unescaped $.
+      j++;
+      continue;
+    }
+    if (ch === '$') {
+      if (j + 1 < limit && text[j + 1] === '$') {
+        return -1;
+      }
+      if (j === openIdx + 1) {
+        return -1;
+      }
+      if (isAsciiWhitespace(text[j - 1])) {
+        return -1;
+      }
+      if (j + 1 < limit && isAsciiDigit(text[j + 1])) {
+        return -1;
+      }
+      return j;
+    }
+  }
+  return -1;
+}
+
 // ── Inline Parser ──────────────────────────────────────────────────────
 
 /**
- * Parse inline markdown (bold, italic, code, links) within a block's text.
- * `baseOffset` is the source offset where `text` starts in the original string.
+ * Parse inline markdown (bold, italic, code, links, LaTeX math) within a
+ * block's text. `baseOffset` is the source offset where `text` starts in the
+ * original string.
  */
 export function parseInline(text: string, baseOffset: number): TextSpan[] {
   const spans: TextSpan[] = [];
@@ -78,20 +201,147 @@ export function parseInline(text: string, baseOffset: number): TextSpan[] {
   };
 
   while (i < text.length) {
-    // Inline code: `text`
+    // Inline code: `text` or ``text`` (highest precedence — ignores math inside)
     if (text[i] === '`') {
-      const closeIdx = text.indexOf('`', i + 1);
-      if (closeIdx !== -1) {
+      const match = findClosingBackticks(text, i);
+      if (match) {
         flush(i);
+        let codeText = text.slice(i + match.fenceLen, match.closeIdx);
+        if (
+          match.fenceLen > 1 &&
+          codeText.length >= 2 &&
+          codeText.startsWith(' ') &&
+          codeText.endsWith(' ') &&
+          codeText.trim().length > 0
+        ) {
+          codeText = codeText.slice(1, -1);
+        }
+        const spanEnd = match.closeIdx + match.fenceLen;
         spans.push({
-          text: text.slice(i + 1, closeIdx),
+          text: codeText,
           style: 'code',
           sourceStart: baseOffset + i,
-          sourceEnd: baseOffset + closeIdx + 1,
+          sourceEnd: baseOffset + spanEnd,
         });
-        i = closeIdx + 1;
+        i = spanEnd;
         normalStart = i;
         continue;
+      }
+      // Unmatched backtick run: skip the whole run as literal text
+      let runEnd = i + 1;
+      while (runEnd < text.length && text[runEnd] === '`') runEnd++;
+      i = runEnd;
+      continue;
+    }
+
+    // Escaped dollar sign: \$ -> literal '$' without opening math
+    if (text[i] === '\\' && text[i + 1] === '$' && !isEscaped(text, i)) {
+      flush(i);
+      spans.push({
+        text: '$',
+        style: 'normal',
+        sourceStart: baseOffset + i,
+        sourceEnd: baseOffset + i + 2,
+      });
+      i += 2;
+      normalStart = i;
+      continue;
+    }
+
+    // Inline-embedded display math: $$...$$
+    if (text[i] === '$' && text[i + 1] === '$' && !isEscaped(text, i)) {
+      const closeIdx = findUnescapedPair(text, '$$', i + 2, text.length, true);
+      if (closeIdx !== -1) {
+        const tex = text.slice(i + 2, closeIdx).trim();
+        const spanEnd = closeIdx + 2;
+        if (tex.length > 0) {
+          const raw = text.slice(i, spanEnd);
+          flush(i);
+          spans.push({
+            text: raw,
+            style: 'math',
+            math: { tex, display: true, raw },
+            sourceStart: baseOffset + i,
+            sourceEnd: baseOffset + spanEnd,
+          });
+          i = spanEnd;
+          normalStart = i;
+          continue;
+        }
+        i = spanEnd;
+        continue;
+      }
+      // Unclosed $$: advance past both '$' so single-$ parser does not misread them
+      i += 2;
+      continue;
+    }
+
+    // Inline math: \(...\)
+    if (text[i] === '\\' && text[i + 1] === '(' && !isEscaped(text, i)) {
+      const closeIdx = findUnescapedPair(text, '\\)', i + 2, text.length, true);
+      if (closeIdx !== -1) {
+        const tex = text.slice(i + 2, closeIdx).trim();
+        const spanEnd = closeIdx + 2;
+        if (tex.length > 0) {
+          const raw = text.slice(i, spanEnd);
+          flush(i);
+          spans.push({
+            text: raw,
+            style: 'math',
+            math: { tex, display: false, raw },
+            sourceStart: baseOffset + i,
+            sourceEnd: baseOffset + spanEnd,
+          });
+          i = spanEnd;
+          normalStart = i;
+          continue;
+        }
+      }
+    }
+
+    // Inline-embedded display math: \[...\]
+    if (text[i] === '\\' && text[i + 1] === '[' && !isEscaped(text, i)) {
+      const closeIdx = findUnescapedPair(text, '\\]', i + 2, text.length, true);
+      if (closeIdx !== -1) {
+        const tex = text.slice(i + 2, closeIdx).trim();
+        const spanEnd = closeIdx + 2;
+        if (tex.length > 0) {
+          const raw = text.slice(i, spanEnd);
+          flush(i);
+          spans.push({
+            text: raw,
+            style: 'math',
+            math: { tex, display: true, raw },
+            sourceStart: baseOffset + i,
+            sourceEnd: baseOffset + spanEnd,
+          });
+          i = spanEnd;
+          normalStart = i;
+          continue;
+        }
+      }
+    }
+
+    // Inline math: $...$ (with currency false-positive guards)
+    if (text[i] === '$' && text[i + 1] !== '$' && !isEscaped(text, i)) {
+      const closeIdx = findClosingSingleDollar(text, i);
+      if (closeIdx !== -1) {
+        const tex = text.slice(i + 1, closeIdx).trim();
+        const spanEnd = closeIdx + 1;
+        if (tex.length > 0) {
+          const raw = text.slice(i, spanEnd);
+          flush(i);
+          spans.push({
+            text: raw,
+            style: 'math',
+            math: { tex, display: false, raw },
+            sourceStart: baseOffset + i,
+            sourceEnd: baseOffset + spanEnd,
+          });
+          i = spanEnd;
+          normalStart = i;
+          continue;
+        }
       }
     }
 
@@ -215,6 +465,201 @@ function findClosingDelimiter(text: string, delim: string, start: number): numbe
   return -1;
 }
 
+// ── Block & Table Math Helpers ─────────────────────────────────────────
+
+interface DisplayMathBlockMatch {
+  endLineIdx: number;
+  nextOffset: number;
+  sourceStart: number;
+  sourceEnd: number;
+  tex: string;
+  raw: string;
+}
+
+/**
+ * Match a standalone single-line or multi-line display math block (`$$...$$` or
+ * `\[...\]`) starting at `lines[startIdx]`. Returns null if the line does not
+ * open a standalone display math block or if the delimiter is never closed.
+ */
+function matchDisplayMathBlock(
+  lines: string[],
+  startIdx: number,
+  startOffset: number,
+  sourceText: string,
+): DisplayMathBlockMatch | null {
+  const firstLine = lines[startIdx];
+  const trimmedStart = firstLine.trimStart();
+  const lead = firstLine.length - trimmedStart.length;
+
+  let closeDelim: string;
+  if (trimmedStart.startsWith('$$')) {
+    closeDelim = '$$';
+  } else if (trimmedStart.startsWith('\\[')) {
+    closeDelim = '\\]';
+  } else {
+    return null;
+  }
+
+  const afterOpen = trimmedStart.slice(2);
+  const firstLineEnd = startOffset + firstLine.length;
+
+  // Single-line form: $$ ... $$ or \[ ... \] with nothing non-whitespace after
+  const sameLineClose = findUnescapedPair(afterOpen, closeDelim, 0);
+  if (sameLineClose !== -1) {
+    if (afterOpen.slice(sameLineClose + 2).trim() !== '') {
+      // Trailing text (or another math span) on the same line -> paragraph inline
+      return null;
+    }
+    const tex = afterOpen.slice(0, sameLineClose).trim();
+    if (tex.length === 0) return null;
+    const trail = firstLine.length - firstLine.trimEnd().length;
+    const sourceStart = startOffset + lead;
+    const sourceEnd = firstLineEnd - trail;
+    return {
+      endLineIdx: startIdx,
+      nextOffset: firstLineEnd + 1,
+      sourceStart,
+      sourceEnd,
+      tex,
+      raw: sourceText.slice(sourceStart, sourceEnd),
+    };
+  }
+
+  // Multi-line form: scan forward for a line closing with `closeDelim`
+  let curOffset = firstLineEnd + 1;
+  for (let j = startIdx + 1; j < lines.length; j++) {
+    const curLine = lines[j];
+    const curLineEnd = curOffset + curLine.length;
+    const closeIdx = findUnescapedPair(curLine, closeDelim, 0);
+    if (closeIdx !== -1) {
+      if (curLine.slice(closeIdx + 2).trim() !== '') {
+        return null;
+      }
+      const parts: string[] = [];
+      if (afterOpen.length > 0) parts.push(afterOpen);
+      for (let k = startIdx + 1; k < j; k++) {
+        parts.push(lines[k]);
+      }
+      const beforeClose = curLine.slice(0, closeIdx);
+      if (beforeClose.length > 0) parts.push(beforeClose);
+      const tex = parts.join('\n').trim();
+      if (tex.length === 0) return null;
+      const trail = curLine.length - curLine.trimEnd().length;
+      const sourceStart = startOffset + lead;
+      const sourceEnd = curLineEnd - trail;
+      return {
+        endLineIdx: j,
+        nextOffset: curLineEnd + 1,
+        sourceStart,
+        sourceEnd,
+        tex,
+        raw: sourceText.slice(sourceStart, sourceEnd),
+      };
+    }
+    curOffset = curLineEnd + 1;
+  }
+
+  // Unclosed delimiter: fall through to paragraph text
+  return null;
+}
+
+interface TableCellSlice {
+  text: string;
+  sourceStart: number;
+}
+
+/**
+ * Split a markdown table row on unescaped `|` while preserving `|` inside
+ * inline code spans and LaTeX math spans (`$...$`, `$$...$$`, `\(...\)`,
+ * `\[...\]`) and tracking exact source offsets for each cell.
+ */
+function splitTableRow(line: string, lineStart: number): TableCellSlice[] {
+  let start = 0;
+  while (start < line.length && isAsciiWhitespace(line[start])) start++;
+  let end = line.length;
+  while (end > start && isAsciiWhitespace(line[end - 1])) end--;
+
+  if (start < end && line[start] === '|') start++;
+  if (end > start && line[end - 1] === '|' && !isEscaped(line, end - 1)) end--;
+
+  const cells: TableCellSlice[] = [];
+  let segStart = start;
+
+  const pushCell = (segEnd: number) => {
+    let cs = segStart;
+    let ce = segEnd;
+    while (cs < ce && isAsciiWhitespace(line[cs])) cs++;
+    while (ce > cs && isAsciiWhitespace(line[ce - 1])) ce--;
+    cells.push({
+      text: line.slice(cs, ce),
+      sourceStart: lineStart + cs,
+    });
+  };
+
+  let p = start;
+  while (p < end) {
+    const ch = line[p];
+    // Inline code span
+    if (ch === '`') {
+      const match = findClosingBackticks(line, p);
+      if (match && match.closeIdx + match.fenceLen <= end) {
+        p = match.closeIdx + match.fenceLen;
+        continue;
+      }
+      let runEnd = p + 1;
+      while (runEnd < end && line[runEnd] === '`') runEnd++;
+      p = runEnd;
+      continue;
+    }
+    // Backslash escape, \(...\), or \[...\]
+    if (ch === '\\' && p + 1 < end) {
+      const next = line[p + 1];
+      if (next === '(') {
+        const closeIdx = findUnescapedPair(line, '\\)', p + 2, end);
+        if (closeIdx !== -1) {
+          p = closeIdx + 2;
+          continue;
+        }
+      } else if (next === '[') {
+        const closeIdx = findUnescapedPair(line, '\\]', p + 2, end);
+        if (closeIdx !== -1) {
+          p = closeIdx + 2;
+          continue;
+        }
+      }
+      p += 2;
+      continue;
+    }
+    // Inline $$...$$ or $...$ math span
+    if (ch === '$') {
+      if (p + 1 < end && line[p + 1] === '$') {
+        const closeIdx = findUnescapedPair(line, '$$', p + 2, end);
+        if (closeIdx !== -1) {
+          p = closeIdx + 2;
+          continue;
+        }
+        p += 2;
+        continue;
+      }
+      const closeIdx = findClosingSingleDollar(line, p, end);
+      if (closeIdx !== -1) {
+        p = closeIdx + 1;
+        continue;
+      }
+    }
+    if (ch === '|') {
+      pushCell(p);
+      segStart = p + 1;
+      p++;
+      continue;
+    }
+    p++;
+  }
+
+  pushCell(end);
+  return cells;
+}
+
 // ── Block Parser ───────────────────────────────────────────────────────
 
 /**
@@ -274,6 +719,32 @@ export function parseMarkdown(text: string): ParsedMarkdown {
     if (line.trim() === '') {
       offset = lineEnd + 1;
       i++;
+      continue;
+    }
+
+    // Standalone display math block: $$...$$ or \[...\] (single-line or multi-line)
+    const mathMatch = matchDisplayMathBlock(lines, i, offset, text);
+    if (mathMatch) {
+      const mathData: MathBlockData = {
+        tex: mathMatch.tex,
+        display: true,
+        raw: mathMatch.raw,
+      };
+      blocks.push({
+        type: 'math',
+        math: mathData,
+        spans: [{
+          text: mathMatch.raw,
+          style: 'math',
+          math: mathData,
+          sourceStart: mathMatch.sourceStart,
+          sourceEnd: mathMatch.sourceEnd,
+        }],
+        sourceStart: mathMatch.sourceStart,
+        sourceEnd: mathMatch.sourceEnd,
+      });
+      i = mathMatch.endLineIdx + 1;
+      offset = mathMatch.nextOffset;
       continue;
     }
 
@@ -374,33 +845,36 @@ export function parseMarkdown(text: string): ParsedMarkdown {
     // Table: lines starting with |
     if (line.trimStart().startsWith('|')) {
       const tableStart = offset;
-      const tableLines: string[] = [line];
+      const tableEntries: Array<{ line: string; lineStart: number }> = [{ line, lineStart: offset }];
       let tableEnd = lineEnd;
       i++;
       offset = lineEnd + 1;
 
       while (i < lines.length && lines[i].trimStart().startsWith('|')) {
-        tableLines.push(lines[i]);
+        tableEntries.push({ line: lines[i], lineStart: offset });
         tableEnd = offset + lines[i].length;
         offset = tableEnd + 1;
         i++;
       }
 
-      // Parse cells: split each row by |, trim, skip separator rows (|---|---|)
+      // Parse cells: split each row by | (respecting code/math), skip separator rows
       const rows: string[][] = [];
-      for (const tl of tableLines) {
-        const stripped = tl.trim().replace(/^\|/, '').replace(/\|$/, '');
-        const cells = stripped.split('|').map(c => c.trim());
+      const cellSpans: TextSpan[][][] = [];
+      for (const entry of tableEntries) {
+        const slices = splitTableRow(entry.line, entry.lineStart);
+        const cells = slices.map(s => s.text);
         // Skip separator rows like |---|---|
-        if (cells.every(c => /^[-:]+$/.test(c))) continue;
+        if (cells.length > 0 && cells.every(c => /^[-:]+$/.test(c))) continue;
         rows.push(cells);
+        cellSpans.push(slices.map(s => parseInline(s.text, s.sourceStart)));
       }
 
       if (rows.length > 0) {
         blocks.push({
           type: 'table',
           cells: rows,
-          spans: [], // not used for tables; layout reads cells directly
+          cellSpans,
+          spans: [], // not used for tables; layout reads cells / cellSpans
           sourceStart: tableStart,
           sourceEnd: tableEnd,
         });
@@ -424,7 +898,8 @@ export function parseMarkdown(text: string): ParsedMarkdown {
         nextLine.startsWith('> ') ||
         nextLine.trimStart().startsWith('```') ||
         nextLine.trimStart().startsWith('|') ||
-        nextLine.match(/^\s*!\[[^\]]*\]\([^)]+\)\s*$/)
+        nextLine.match(/^\s*!\[[^\]]*\]\([^)]+\)\s*$/) ||
+        matchDisplayMathBlock(lines, i, offset, text) !== null
       ) {
         break;
       }
@@ -491,6 +966,18 @@ export function estimateMarkdownHeight(
 
     if (prevBlock) totalHeight += 4;
 
+    // Display math block ($$...$$ or \[...\])
+    const estMathMatch = matchDisplayMathBlock(lines, i, 0, text);
+    if (estMathMatch) {
+      const texRows = Math.max(1, estMathMatch.tex.split(/\n|\\\\/).filter(r => r.trim().length > 0).length);
+      const hasTall = /\\(frac|dfrac|tfrac|sum|int|prod|lim|binom|begin\{)/.test(estMathMatch.tex);
+      const rowHeight = Math.round(baseFontSize * (hasTall ? 2.4 : 1.7));
+      totalHeight += Math.max(Math.round(baseFontSize * 2.2), texRows * rowHeight) + 12;
+      prevBlock = true;
+      i = estMathMatch.endLineIdx + 1;
+      continue;
+    }
+
     // Heading
     const headingMatch = line.match(/^(#{1,6})\s+(.*)$/);
     if (headingMatch) {
@@ -552,9 +1039,8 @@ export function estimateMarkdownHeight(
       if (prevBlock) totalHeight += 4;
       const tableRows: string[][] = [];
       while (i < lines.length && lines[i].trimStart().startsWith('|')) {
-        const stripped = lines[i].trim().replace(/^\|/, '').replace(/\|$/, '');
-        const cells = stripped.split('|').map(c => c.trim());
-        if (!cells.every(c => /^[-:]+$/.test(c))) tableRows.push(cells);
+        const cells = splitTableRow(lines[i], 0).map(s => s.text);
+        if (!(cells.length > 0 && cells.every(c => /^[-:]+$/.test(c)))) tableRows.push(cells);
         i++;
       }
 
@@ -625,10 +1111,14 @@ export function estimateMarkdownHeight(
       const nextLine = lines[i];
       if (
         nextLine.trim() === '' ||
-        nextLine.match(/^#{1,3}\s/) ||
+        nextLine.match(/^#{1,6}\s/) ||
         nextLine.match(/^\s*[-*]\s+/) ||
+        nextLine.match(/^\s*\d{1,3}[.)]\s+/) ||
         nextLine.startsWith('> ') ||
-        nextLine.trimStart().startsWith('```')
+        nextLine.trimStart().startsWith('```') ||
+        nextLine.trimStart().startsWith('|') ||
+        nextLine.match(/^\s*!\[[^\]]*\]\([^)]+\)\s*$/) ||
+        matchDisplayMathBlock(lines, i, 0, text) !== null
       ) break;
       paraText += ' ' + nextLine;
       i++;

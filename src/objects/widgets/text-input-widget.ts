@@ -674,9 +674,18 @@ export class TextInputWidget extends WidgetAbject {
       this.cachedMdText = this.text;
       this.cachedMdWidth = maxWidth;
       this.cachedMdFontSize = fontSize;
-      this.imageSpans = this.cachedMdLayout.lines
-        .filter((l) => l.image)
-        .map((l) => ({ start: l.image!.sourceStart, end: l.image!.sourceEnd }));
+      const atomicSpans: Array<{ start: number; end: number }> = [];
+      for (const line of this.cachedMdLayout.lines) {
+        if (line.image) {
+          atomicSpans.push({ start: line.image.sourceStart, end: line.image.sourceEnd });
+        }
+        for (const run of line.runs) {
+          if (run.math?.ok && run.sourceEnd > run.sourceStart) {
+            atomicSpans.push({ start: run.sourceStart, end: run.sourceEnd });
+          }
+        }
+      }
+      this.imageSpans = atomicSpans;
     }
     return this.cachedMdLayout;
   }
@@ -781,7 +790,7 @@ export class TextInputWidget extends WidgetAbject {
       const ln = lines[j];
       if (ln.image) return ln.image.sourceStart;
       for (const run of ln.runs) {
-        if (run.text.length > 0) return run.sourceStart;
+        if (run.text.length > 0 || run.math?.ok) return run.sourceStart;
       }
     }
     return Infinity;
@@ -808,8 +817,12 @@ export class TextInputWidget extends WidgetAbject {
       let runX = ox + textPadding + line.indent;
       let lastEnd = -1;
       for (const run of line.runs) {
-        if (run.text.length === 0) { runX += run.width; continue; }
+        if (run.text.length === 0 && !run.math?.ok) { runX += run.width; continue; }
         if (pos >= run.sourceStart && pos <= run.sourceEnd) {
+          if (run.math?.ok) {
+            const x = pos <= run.sourceStart ? runX : runX + run.width;
+            return { x, top: lineTop, height: line.height };
+          }
           const col = Math.min(pos - run.sourceStart, run.text.length);
           const before = col > 0 ? await this.measureText(surfaceId, run.text.substring(0, col), run.font) : 0;
           return { x: runX + before, top: lineTop, height: line.height };
@@ -874,10 +887,14 @@ export class TextInputWidget extends WidgetAbject {
 
     let runX = textPadding + targetLine.indent;
     for (const run of targetLine.runs) {
-      if (run.text.length === 0) { runX += run.width; continue; }
+      if (run.text.length === 0 && !run.math?.ok) { runX += run.width; continue; }
       const isLast = run === targetLine.runs[targetLine.runs.length - 1];
       if (clickX < runX + run.width || isLast) {
-        const localX = Math.max(0, clickX - runX);
+        const rawLocalX = clickX - runX;
+        if (run.math?.ok) {
+          return rawLocalX < run.width / 2 ? run.sourceStart : run.sourceEnd;
+        }
+        const localX = Math.max(0, rawLocalX);
         const col = await this.colFromX(localX, run.text, surfaceId, run.font);
         return Math.min(run.sourceStart + col, run.sourceEnd);
       }

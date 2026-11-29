@@ -54,6 +54,7 @@
     "jsqr": "^1.4.0",
     "libav.js": "6.10.9",
     "linkedom": "^0.18.0",
+    "mathjax-full": "^3.2.2",
     "minisearch": "^7.2.0",
     "node-datachannel": "^0.32.1",
     "playwright": "^1.40.0",

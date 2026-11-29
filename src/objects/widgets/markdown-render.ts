@@ -19,6 +19,14 @@ import { HEADING_RULE_PAD } from './rich-text-layout.js';
 import type { ThemeData } from '../../core/theme-data.js';
 import { shapeOf } from '../../core/theme-data.js';
 import { withAlpha, hatch } from './widget-types.js';
+import { renderLatexMath, buildMathDrawCommands } from './latex-math.js';
+
+function parseFontSize(font: string): number {
+  const match = /(\d+(?:\.\d+)?)px/.exec(font);
+  if (!match) return 14;
+  const parsed = Number(match[1]);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 14;
+}
 
 export interface RichTextRenderOptions {
   surfaceId: string;
@@ -70,7 +78,7 @@ export async function renderRichTextCommands(
   for (const line of layout.lines) {
     const lineTop = oy + yShift + line.y;
     const lineBottom = lineTop + line.height;
-    const textY = lineTop + line.height * 0.7;
+    const textY = lineTop + (line.baseline ?? line.height * 0.7);
     if (lineTop > oy + height) break; // past the bottom edge
     if (clip && (lineBottom < clip.top || lineTop > clip.bottom)) continue;
 
@@ -104,32 +112,57 @@ export async function renderRichTextCommands(
       commands.push({ type: 'rect', surfaceId, params: { x: ox + 2, y: lineTop, width: 4, height: line.height, fill: theme.accent } });
     }
 
-    // Selection highlights (behind text). Per-run, mapped from source offsets.
-    if (sel && measure) {
+    // Selection highlights (behind text and math). Per-run, mapped from source offsets.
+    if (sel) {
       let selRunX = ox + textPadding + line.indent;
       for (const run of line.runs) {
-        if (run.text.length === 0) { selRunX += run.width; continue; }
+        if (run.text.length === 0 && !run.math?.ok) { selRunX += run.width; continue; }
         const overlapStart = Math.max(sel.start, run.sourceStart);
         const overlapEnd = Math.min(sel.end, run.sourceEnd);
         if (overlapStart < overlapEnd) {
-          const dispStart = Math.min(overlapStart - run.sourceStart, run.text.length);
-          const dispEnd = Math.min(overlapEnd - run.sourceStart, run.text.length);
-          let hlX = selRunX;
-          let hlW = run.width;
-          if (dispStart > 0) hlX = selRunX + await measure(run.text.substring(0, dispStart), run.font);
-          if (dispEnd < run.text.length) hlW = await measure(run.text.substring(dispStart, dispEnd), run.font);
-          else hlW = (selRunX + run.width) - hlX;
-          if (hlW > 0) {
-            commands.push({ type: 'rect', surfaceId, params: { x: hlX, y: lineTop, width: hlW, height: line.height, fill: theme.selectionBg } });
+          if (run.math?.ok) {
+            if (run.width > 0) {
+              commands.push({ type: 'rect', surfaceId, params: { x: selRunX, y: lineTop, width: run.width, height: line.height, fill: theme.selectionBg } });
+            }
+          } else if (measure) {
+            const dispStart = Math.min(overlapStart - run.sourceStart, run.text.length);
+            const dispEnd = Math.min(overlapEnd - run.sourceStart, run.text.length);
+            let hlX = selRunX;
+            let hlW = run.width;
+            if (dispStart > 0) hlX = selRunX + await measure(run.text.substring(0, dispStart), run.font);
+            if (dispEnd < run.text.length) hlW = await measure(run.text.substring(dispStart, dispEnd), run.font);
+            else hlW = (selRunX + run.width) - hlX;
+            if (hlW > 0) {
+              commands.push({ type: 'rect', surfaceId, params: { x: hlX, y: lineTop, width: hlW, height: line.height, fill: theme.selectionBg } });
+            }
           }
         }
         selRunX += run.width;
       }
     }
 
-    // Styled runs.
+    // Styled runs (including vector LaTeX math runs).
     let runX = ox + textPadding + line.indent;
     for (const run of line.runs) {
+      if (run.math?.ok) {
+        const fontSize = run.mathFontSize ?? parseFontSize(run.font);
+        const rendered = renderLatexMath(run.math.tex, {
+          display: run.math.display,
+          fontSize,
+        });
+        if (rendered.ok && rendered.commands.length > 0) {
+          const mathY = textY - run.math.ascent;
+          const maxFitW = run.width > 0 && run.width < rendered.width ? run.width : undefined;
+          commands.push(...buildMathDrawCommands(rendered, surfaceId, runX, mathY, run.fill, maxFitW));
+          if (run.href) {
+            commands.push({ type: 'line', surfaceId, params: { x1: runX, y1: textY + 2, x2: runX + run.width, y2: textY + 2, stroke: run.fill, lineWidth: 1 } });
+          }
+        } else if (run.text.length > 0) {
+          commands.push({ type: 'text', surfaceId, params: { x: runX, y: textY, text: run.text, font: run.font, fill: run.fill, baseline: 'alphabetic' } });
+        }
+        runX += run.width;
+        continue;
+      }
       if (run.text.length === 0) continue;
       if (inlineCodeBg && !line.codeBackground && line.blockType !== 'table' && run.fill === theme.accent && run.font.includes('Mono')) {
         commands.push({ type: 'rect', surfaceId, params: { x: runX - 2, y: lineTop + 1, width: run.width + 4, height: line.height - 2, fill: withAlpha(theme.textPrimary, 0.08) } });

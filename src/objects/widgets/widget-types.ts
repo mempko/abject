@@ -482,3 +482,84 @@ export function hatch(
 export function squareMark(surfaceId: string, cx: number, cy: number, size: number, fill: string): Cmd[] {
   return [{ type: 'rect', surfaceId, params: { x: Math.round(cx - size / 2), y: Math.round(cy - size / 2), width: size, height: size, fill } }];
 }
+
+// ── LaTeX Math Types ───────────────────────────────────────────────────────
+
+/** Display style of a LaTeX math expression inside markdown. */
+export type MathDisplayMode = 'inline' | 'display';
+
+/** Metadata carried by an inline or display LaTeX math span. */
+export interface MathSpanData {
+  /** Raw TeX expression without surrounding delimiters ($...$, $$...$$, \\(...\\), \\[...\\]). */
+  tex: string;
+  /** True for display math ($$...$$, \\[...\\]), false for inline math ($...$, \\(...\\)). */
+  display: boolean;
+  /** Original source text including delimiters, preserved for error fallback and selection/copy. */
+  raw: string;
+}
+
+/** Metadata carried by a standalone display-math markdown block (block.type === 'math'). */
+export interface MathBlockData extends MathSpanData {
+  display: true;
+}
+
+/** Surface-agnostic compositor draw command emitted by the LaTeX math engine. */
+export interface MathDrawCommand {
+  type: DrawCommandType;
+  params: Record<string, unknown>;
+}
+
+/** Surface-bound compositor draw command ready to enqueue on a surface. */
+export interface SurfaceDrawCommand {
+  type: DrawCommandType;
+  surfaceId: string;
+  params: Record<string, unknown>;
+}
+
+/** Pre-rendered LaTeX math layout metrics and vector draw commands at a specific fontSize. */
+export interface RenderedMath {
+  /** Raw TeX expression without surrounding delimiters. */
+  tex: string;
+  /** True when rendered in display mode, false for inline mode. */
+  display: boolean;
+  /** CSS font size in px used to compute metrics and command coordinates. */
+  fontSize: number;
+  /** Total rendered width in CSS pixels. */
+  width: number;
+  /** Total rendered height in CSS pixels (ascent + descent). */
+  height: number;
+  /** Distance in CSS pixels from the top of the box to the math baseline (y = 0 in MathJax). */
+  ascent: number;
+  /** Distance in CSS pixels from the math baseline to the bottom of the box. */
+  descent: number;
+  /** CSS vertical-align offset in px (negative extends below baseline). */
+  verticalAlign: number;
+  /** Local-coordinate vector draw commands with origin (0, 0) at box top-left; uses 'currentColor' sentinel for theme ink. */
+  commands: MathDrawCommand[];
+  /** True when MathJax rendered cleanly; false on parse/runtime error (caller should fall back to raw LaTeX text). */
+  ok: boolean;
+  /** Diagnostic error message when ok is false. */
+  error?: string;
+}
+
+/** Math payload attached to a RichTextLayout StyledRun when style === 'math'. */
+export interface MathRunData {
+  /** Raw TeX expression without surrounding delimiters. */
+  tex: string;
+  /** True for display math, false for inline math. */
+  display: boolean;
+  /** Original source text including delimiters (used for fallback rendering and selection/copy). */
+  raw: string;
+  /** Rendered box width in px (0 if fallback). */
+  width: number;
+  /** Rendered box height in px (0 if fallback). */
+  height: number;
+  /** Distance in px from box top to math baseline (0 if fallback). */
+  ascent: number;
+  /** Distance in px from math baseline to box bottom (0 if fallback). */
+  descent: number;
+  /** True when math rendered cleanly; false when falling back to raw text. */
+  ok: boolean;
+  /** Diagnostic error message when ok is false. */
+  error?: string;
+}
