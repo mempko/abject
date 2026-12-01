@@ -338,3 +338,11 @@ test('one window holds several shells at once: tabs switch, close and rename', a
     await view.hide();
   }
 });
+
+test('TerminalView carries the system tag so Taskbar does not list it twice', () => {
+  const view = new TerminalView();
+  assert.ok(
+    view.manifest.tags?.includes('system'),
+    'TerminalView manifest.tags must include "system" so Taskbar.discoverShowableObjects() excludes it from the lower section',
+  );
+});

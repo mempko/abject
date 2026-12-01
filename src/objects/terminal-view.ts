@@ -561,7 +561,7 @@ export class TerminalView extends Abject {
             { name: 'input', description: 'Keyboard, mouse and paste events forwarded from the canvas.', parameters: [{ name: 'type', type: { kind: 'primitive', primitive: 'string' }, description: 'keydown | mousedown | mouseup | mousemove | wheel | paste | canvasResize' }] },
           ],
         },
-        tags: ['ui', 'terminal'],
+        tags: ['system', 'ui', 'terminal'],
       },
     });
     this.setupHandlers();
