@@ -45,8 +45,8 @@ const MIN_LABEL_CHARS = 4;
 /** A label wider than this wastes the strip on one tab. */
 const MAX_LABEL_CHARS = 30;
 
-/** The budget the strip has to give each label, after fixed chrome. */
-const STRIP_RESERVED_PX = 170;
+/** The budget the strip has to give each label, after fixed chrome (`+ Tab`, `+ Window`, `Rename`). */
+const STRIP_RESERVED_PX = 280;
 /** What one tab spends on its close button and padding. */
 const TAB_CHROME_PX = 30;
 

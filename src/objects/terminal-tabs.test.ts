@@ -96,7 +96,18 @@ test('the tab set refuses what a strip cannot show', () => {
   const crowded = labelBudget(500, 12);
   assert.ok(roomy > crowded, 'the strip gives each tab less room as more open');
   assert.ok(crowded >= 4, 'a label never collapses to nothing');
-  assert.equal(labelBudget(900, 2), labelBudget(900, 2), 'the budget is a pure function of width and count');
+  // With + Window added to the strip (reserved 280px), widths below the ceiling
+  // shrink smoothly with tab count and grow with available width.
+  assert.equal(labelBudget(280, 1), 4, 'strip width equal to reserved chrome hits the minimum label floor');
+  assert.equal(labelBudget(430, 3), 20, 'unclamped 3-tab budget at 430px strip width');
+  assert.equal(labelBudget(430, 4), 7, 'unclamped 4-tab budget at 430px strip width');
+  assert.equal(labelBudget(430, 6), 4, 'crowded 6-tab budget at 430px hits minimum floor');
+  assert.ok(labelBudget(430, 3) > labelBudget(430, 4), 'four tabs get less label room than three below the clamp');
+  assert.ok(labelBudget(430, 4) > labelBudget(430, 6), 'six tabs get less label room than four below the clamp');
+  assert.equal(labelBudget(390, 2), 25, 'unclamped 2-tab budget at 390px strip width');
+  assert.equal(labelBudget(360, 2), 10, 'unclamped 2-tab budget at 360px strip width');
+  assert.ok(labelBudget(390, 2) > labelBudget(360, 2), 'wider strips allocate more label room below the clamp');
+  assert.equal(labelBudget(900, 2), 30, 'wide strips clamp at MAX_LABEL_CHARS');
 });
 
 // ── The window, over real sessions ───────────────────────────────────────
@@ -104,6 +115,7 @@ test('the tab set refuses what a strip cannot show', () => {
 class Endpoint extends Abject {
   fields: Record<string, unknown> = {};
   draws: Array<Record<string, unknown>> = [];
+  layoutChildren: Array<Record<string, any>> = [];
   destroyed = false;
   value = '';
 
@@ -119,11 +131,25 @@ class Endpoint extends Abject {
   fire(aspect: string, value?: unknown): void { this.changed(aspect, value); }
 }
 
+interface WindowSpecRecord {
+  title?: string;
+  rect?: { x: number; y: number; width: number; height: number };
+  zIndex?: number;
+  resizable?: boolean;
+}
+
 class Display extends Abject {
   windows: AbjectId[] = [];
+  windowSpecs = new Map<AbjectId, WindowSpecRecord>();
+  rootLayouts = new Map<AbjectId, Endpoint>();
+  nestedHBoxes = new Map<AbjectId, Endpoint[]>();
+  canvases = new Map<AbjectId, Endpoint>();
+  widgetsByWindow = new Map<AbjectId, Endpoint[]>();
   widgets: Endpoint[] = [];
   destroyed: AbjectId[] = [];
+  raised: AbjectId[] = [];
   endpoints: Endpoint[] = [];
+  displaySize = { width: 1400, height: 900 };
 
   constructor() {
     super({ manifest: { name: 'WidgetManager', version: '1', description: 'Display fixture',
@@ -135,53 +161,127 @@ class Display extends Abject {
 
   private async endpoint(name: string): Promise<Endpoint> {
     // On the same bus as everything else, so the id these widgets hand back is
-    // one the window can actually reach.
+    // one the window can actually reach. Do not override Abject's built-in
+    // addDependent handler so fire() delivers real 'changed' events on the bus.
     const e = new Endpoint(name);
     await e.init(this.bus, this.id);
     e.on('update', (msg: any) => { e.fields = { ...e.fields, ...(msg.payload ?? {}) }; if (typeof msg.payload?.value === 'string') e.value = msg.payload.value; return true; });
-    e.on('addDependent', () => true);
     e.on('destroy', () => { e.destroyed = true; return true; });
     e.on('getValue', () => e.value);
     e.on('draw', (msg: any) => { e.draws.push(msg.payload ?? {}); return true; });
     e.on('getCanvasSize', () => ({ width: 800, height: 480 }));
     e.on('setTitle', (msg: any) => { e.fields.title = msg.payload?.title; return true; });
-    for (const m of ['addLayoutChild', 'addLayoutChildren', 'addLayoutSpacer', 'updateLayoutChild', 'clearLayoutChildren']) {
-      e.on(m, (msg: any) => { e.fields[m] = msg.payload; return true; });
-    }
+    e.on('clearLayoutChildren', () => { e.layoutChildren = []; e.fields.clearLayoutChildren = true; return true; });
+    e.on('addLayoutChild', (msg: any) => { e.layoutChildren.push(msg.payload ?? {}); e.fields.addLayoutChild = msg.payload; return true; });
+    e.on('addLayoutChildren', (msg: any) => {
+      const list = Array.isArray(msg.payload?.children) ? msg.payload.children : [];
+      e.layoutChildren.push(...list);
+      e.fields.addLayoutChildren = msg.payload;
+      return true;
+    });
+    e.on('addLayoutSpacer', (msg: any) => { e.layoutChildren.push({ spacer: true, ...(msg.payload ?? {}) }); e.fields.addLayoutSpacer = msg.payload; return true; });
+    e.on('updateLayoutChild', (msg: any) => {
+      e.fields.updateLayoutChild = msg.payload;
+      const idx = e.layoutChildren.findIndex(c => c.widgetId && c.widgetId === msg.payload?.widgetId);
+      if (idx >= 0) e.layoutChildren[idx] = { ...e.layoutChildren[idx], ...msg.payload };
+      return true;
+    });
     this.endpoints.push(e);
     return e;
   }
 
   async wire(bus: MessageBus): Promise<this> {
     await this.init(bus, undefined);
-    this.on('getDisplayInfo', () => ({ width: 1400, height: 900 }));
+    this.on('getDisplayInfo', () => ({ ...this.displaySize }));
     this.on('createWindowAbject', async (msg: any) => {
       const w = await this.endpoint('Window');
       this.windows.push(w.id);
-      (w as any).title = msg.payload?.title;
+      const payload = (msg.payload ?? {}) as WindowSpecRecord;
+      this.windowSpecs.set(w.id, payload);
+      (w as any).title = payload.title;
       return w.id;
     });
-    for (const m of ['createVBox', 'createHBox', 'createNestedHBox', 'createNestedVBox', 'createCanvas']) {
+    this.on('createVBox', async (msg: any) => {
+      const e = await this.endpoint('createVBox');
+      e.fields.margins = msg.payload?.margins;
+      e.fields.spacing = msg.payload?.spacing;
+      if (msg.payload?.windowId) this.rootLayouts.set(msg.payload.windowId, e);
+      return e.id;
+    });
+    this.on('createNestedHBox', async (msg: any) => {
+      const e = await this.endpoint('createNestedHBox');
+      e.fields.margins = msg.payload?.margins;
+      e.fields.spacing = msg.payload?.spacing;
+      e.fields.style = msg.payload?.style;
+      const parentId = msg.payload?.parentLayoutId as AbjectId | undefined;
+      if (parentId) {
+        const list = this.nestedHBoxes.get(parentId) ?? [];
+        list.push(e);
+        this.nestedHBoxes.set(parentId, list);
+      }
+      return e.id;
+    });
+    this.on('createCanvas', async (msg: any) => {
+      const e = await this.endpoint('createCanvas');
+      if (msg.payload?.windowId) this.canvases.set(msg.payload.windowId, e);
+      return e.id;
+    });
+    for (const m of ['createHBox', 'createNestedVBox']) {
       this.on(m, async () => (await this.endpoint(m)).id);
     }
     this.on('create', async (msg: any) => {
-      const specs = (msg.payload?.specs ?? []) as Array<{ type: string; text?: string }>;
+      const specs = (msg.payload?.specs ?? []) as Array<{ type: string; windowId?: AbjectId; text?: string; placeholder?: string; value?: string; style?: Record<string, unknown> }>;
       const out: AbjectId[] = [];
       for (const spec of specs) {
         const e = await this.endpoint(spec.type);
+        e.fields.type = spec.type;
+        e.fields.windowId = spec.windowId;
         e.fields.text = spec.text;
+        e.fields.placeholder = spec.placeholder;
+        e.fields.style = spec.style;
+        if (typeof spec.value === 'string') e.value = spec.value;
         this.widgets.push(e);
+        if (spec.windowId) {
+          const list = this.widgetsByWindow.get(spec.windowId) ?? [];
+          list.push(e);
+          this.widgetsByWindow.set(spec.windowId, list);
+        }
         out.push(e.id);
       }
       return { widgetIds: out };
     });
+    this.on('raiseWindow', (msg: any) => { this.raised.push(msg.payload?.windowId); return true; });
     this.on('destroyWindowAbject', (msg: any) => { this.destroyed.push(msg.payload?.windowId); return true; });
     return this;
   }
 
   /** The strip button that is showing a given name right now. */
   buttonShowing(text: string): Endpoint | undefined {
-    return this.widgets.find(w => w.fields.text === text);
+    return this.widgets.find(w => !w.destroyed && w.fields.text === text);
+  }
+
+  /** Find a live widget in a specific window by its text label. */
+  buttonInWindow(windowId: AbjectId, text: string): Endpoint | undefined {
+    return (this.widgetsByWindow.get(windowId) ?? []).find(w => !w.destroyed && w.fields.text === text);
+  }
+
+  /** Find the rename textInput in a specific window. */
+  inputInWindow(windowId: AbjectId): Endpoint | undefined {
+    return (this.widgetsByWindow.get(windowId) ?? []).find(w => !w.destroyed && w.fields.type === 'textInput');
+  }
+
+  stripLayoutFor(windowId: AbjectId): Endpoint | undefined {
+    const root = this.rootLayouts.get(windowId);
+    return root ? this.nestedHBoxes.get(root.id)?.[0] : undefined;
+  }
+
+  renameRowFor(windowId: AbjectId): Endpoint | undefined {
+    const root = this.rootLayouts.get(windowId);
+    return root ? this.nestedHBoxes.get(root.id)?.[1] : undefined;
+  }
+
+  canvasFor(windowId: AbjectId): Endpoint | undefined {
+    return this.canvases.get(windowId);
   }
 }
 
@@ -345,4 +445,365 @@ test('TerminalView carries the system tag so Taskbar does not list it twice', ()
     view.manifest.tags?.includes('system'),
     'TerminalView manifest.tags must include "system" so Taskbar.discoverShowableObjects() excludes it from the lower section',
   );
+});
+
+test('multi-window creation via newWindow(), + Window button, and Ctrl+Shift+N alongside per-window tabs', async () => {
+  const bus = new MessageBus();
+  const display = await new Display().wire(bus);
+  const consent = await new Consent().wire(bus);
+  const view = new Harness(display, consent);
+  await view.init(bus, undefined);
+
+  try {
+    // First window via show().
+    assert.equal(await view.show(), true);
+    const firstState = await view.getState() as any;
+    const w1 = firstState.windowId as AbjectId;
+    assert.ok(w1, 'show() opens the first window');
+    assert.equal(firstState.windowCount, 1);
+
+    // Second window via newWindow() API.
+    const w2Res = await view.newWindow();
+    assert.equal(w2Res.success, true, 'newWindow() opens a second independent window');
+    const w2 = w2Res.windowId!;
+    assert.notEqual(w2, w1, 'newWindow() creates a distinct windowId');
+    assert.equal(view.windows().windowCount, 2);
+    assert.equal(view.windows().activeWindowId, w2);
+
+    // Third window via clicking the + Window strip button in window 1.
+    const plusWindowBtn = display.buttonInWindow(w1, '+ Window');
+    assert.ok(plusWindowBtn, 'window 1 strip has a + Window button');
+    plusWindowBtn!.fire('click');
+    await until(async () => (view.windows().windowCount === 3 ? true : undefined), '+ Window click to open window 3');
+    const w3 = view.windows().activeWindowId!;
+    assert.notEqual(w3, w1);
+    assert.notEqual(w3, w2);
+
+    // Fourth window via Ctrl+Shift+N sent from window 2's canvas.
+    const canvas2 = display.canvasFor(w2)!;
+    assert.ok(canvas2, 'window 2 has its own canvas');
+    await canvas2.call(view.id, 'input', {
+      type: 'keydown',
+      key: 'N',
+      code: 'KeyN',
+      modifiers: { ctrl: true, shift: true },
+    });
+    assert.equal(view.windows().windowCount, 4, 'Ctrl+Shift+N opens a fourth terminal window');
+    const w4 = view.windows().activeWindowId!;
+    assert.ok(![w1, w2, w3].includes(w4), 'Ctrl+Shift+N creates a fresh windowId');
+
+    // Creating a tab via + New tab button in window 1 adds a tab only to window 1.
+    const plusTabBtn1 = display.buttonInWindow(w1, '+ New tab');
+    assert.ok(plusTabBtn1, 'window 1 strip has a + New tab button');
+    plusTabBtn1!.fire('click');
+    await until(async () => (((await view.getState(w1)) as any).tabCount === 2 ? true : undefined), '+ New tab click in window 1');
+    assert.equal(((await view.getState(w2)) as any).tabCount, 1, 'window 2 tab count unaffected by + New tab in window 1');
+    assert.equal(((await view.getState(w3)) as any).tabCount, 1, 'window 3 tab count unaffected');
+    assert.equal(((await view.getState(w4)) as any).tabCount, 1, 'window 4 tab count unaffected');
+
+    // Ctrl+Shift+T on window 2's canvas adds a tab only to window 2.
+    await canvas2.call(view.id, 'input', {
+      type: 'keydown',
+      key: 'T',
+      code: 'KeyT',
+      modifiers: { ctrl: true, shift: true },
+    });
+    assert.equal(((await view.getState(w2)) as any).tabCount, 2, 'Ctrl+Shift+T adds a tab to window 2');
+    assert.equal(((await view.getState(w1)) as any).tabCount, 2, 'window 1 tab count stays 2');
+    assert.equal(consent.records.size, 6, 'all 6 tabs across 4 windows hold distinct live sessions');
+  } finally {
+    await view.hide();
+  }
+});
+
+test('independent per-window tabs, UI rename, and isolated canvas I/O across windows', async () => {
+  const bus = new MessageBus();
+  const display = await new Display().wire(bus);
+  const consent = await new Consent().wire(bus);
+  const view = new Harness(display, consent);
+  await view.init(bus, undefined);
+
+  try {
+    await view.show();
+    const w1 = ((await view.getState()) as any).windowId as AbjectId;
+    const w1t1 = ((await view.getState(w1)) as any).activeTabId as string;
+    const w1s1 = ((await view.getState(w1)) as any).sessionId as AbjectId;
+
+    const w2Open = await view.newWindow();
+    assert.equal(w2Open.success, true);
+    const w2 = w2Open.windowId!;
+    const w2t1 = w2Open.tabId!;
+    const w2s1 = w2Open.sessionId! as AbjectId;
+
+    // Open a second tab in each window.
+    const w1t2Res = await view.newTab(undefined, 'w1-second', w1);
+    assert.equal(w1t2Res.success, true);
+    const w1t2 = w1t2Res.tabId!;
+    const w1s2 = w1t2Res.sessionId! as AbjectId;
+
+    const w2t2Res = await view.newTab(undefined, 'w2-second', w2);
+    assert.equal(w2t2Res.success, true);
+    const w2t2 = w2t2Res.tabId!;
+    const w2s2 = w2t2Res.sessionId! as AbjectId;
+
+    assert.equal(((await view.getState(w1)) as any).tabCount, 2);
+    assert.equal(((await view.getState(w2)) as any).tabCount, 2);
+    assert.equal(consent.records.size, 4, 'four independent shells across two windows');
+
+    // Switching tab in window 1 does not change window 2's active tab.
+    await view.selectTab(w1t1, w1);
+    assert.equal(((await view.getState(w1)) as any).activeTabId, w1t1);
+    assert.equal(((await view.getState(w2)) as any).activeTabId, w2t2, 'window 2 active tab stays w2t2');
+
+    // Rename active tab in window 1 through the UI controls (Rename -> input -> Save).
+    const renameBtn1 = display.buttonInWindow(w1, 'Rename')!;
+    const renameRow1 = display.renameRowFor(w1)!;
+    const renameRow2 = display.renameRowFor(w2)!;
+    const renameInput1 = display.inputInWindow(w1)!;
+    const saveBtn1 = display.buttonInWindow(w1, 'Save')!;
+    assert.equal(renameRow1.fields.visible, false, 'rename row starts hidden in window 1');
+    assert.equal(renameRow2.fields.visible, false, 'rename row starts hidden in window 2');
+
+    renameBtn1.fire('click');
+    await until(async () => (renameRow1.fields.visible === true ? true : undefined), 'window 1 rename row to open');
+    assert.equal(renameRow2.fields.visible, false, 'opening rename row in window 1 leaves window 2 rename row hidden');
+    renameInput1.value = 'backend';
+    saveBtn1.fire('click');
+    await until(async () => (renameRow1.fields.visible === false ? true : undefined), 'window 1 rename row to close on Save');
+
+    const w1State = (await view.getState(w1)) as any;
+    const w2State = (await view.getState(w2)) as any;
+    assert.equal(w1State.tabs.find((t: any) => t.tabId === w1t1).name, 'backend', 'window 1 tab renamed');
+    assert.ok(display.buttonInWindow(w1, 'backend'), 'window 1 strip shows renamed tab');
+    assert.equal(w2State.tabs.find((t: any) => t.tabId === w2t1).name, 'Terminal 1', 'window 2 tab 1 name unaffected');
+    assert.equal(w2State.tabs.find((t: any) => t.tabId === w2t2).name, 'w2-second', 'window 2 tab 2 name unaffected');
+
+    // Isolated canvas I/O: keystrokes on each window's own canvas route only to that window's active shell.
+    const canvas1 = display.canvasFor(w1)!;
+    const canvas2 = display.canvasFor(w2)!;
+    const typeLine = async (canvas: Endpoint, line: string): Promise<void> => {
+      for (const ch of line) {
+        await canvas.call(view.id, 'input', { type: 'keydown', key: ch, code: '', modifiers: {} });
+      }
+      await canvas.call(view.id, 'input', { type: 'keydown', key: 'Enter', code: 'Enter', modifiers: {} });
+    };
+    await typeLine(canvas1, 'echo $((90000+101))');
+    await typeLine(canvas2, 'echo $((90000+202))');
+
+    await until(async () => ((await consent.screenText(w1s1)).includes('90101') ? true : undefined), 'window 1 active shell output');
+    await until(async () => ((await consent.screenText(w2s2)).includes('90202') ? true : undefined), 'window 2 active shell output');
+
+    const s1Text = await consent.screenText(w1s1);
+    const s2Text = await consent.screenText(w1s2);
+    const s3Text = await consent.screenText(w2s1);
+    const s4Text = await consent.screenText(w2s2);
+    assert.ok(!s1Text.includes('90202'), 'window 1 active shell never sees window 2 input');
+    assert.ok(!s4Text.includes('90101'), 'window 2 active shell never sees window 1 input');
+    assert.ok(!s2Text.includes('90101') && !s2Text.includes('90202'), 'window 1 background tab stays isolated');
+    assert.ok(!s3Text.includes('90101') && !s3Text.includes('90202'), 'window 2 background tab stays isolated');
+
+    // Closing a tab in window 1 does not affect window 2.
+    const closedTab = await view.closeTab(w1t2, w1);
+    assert.equal(closedTab.success, true);
+    assert.equal(closedTab.closedWindow, undefined);
+    assert.equal(((await view.getState(w1)) as any).tabCount, 1);
+    assert.equal(((await view.getState(w2)) as any).tabCount, 2, 'closing a tab in window 1 preserves all window 2 tabs');
+    assert.equal(((await view.getState(w2)) as any).activeTabId, w2t2);
+    assert.ok(consent.closed.includes(w1s2), 'closed tab session in window 1 was terminated');
+    assert.equal(consent.records.size, 3);
+  } finally {
+    await view.hide();
+  }
+});
+
+test('closing windows cleans up per-window sessions and emits visibility=false only when the last window closes', async () => {
+  const bus = new MessageBus();
+  const display = await new Display().wire(bus);
+  const consent = await new Consent().wire(bus);
+  const view = new Harness(display, consent);
+  await view.init(bus, undefined);
+
+  const observer = new Endpoint('TaskbarObserver');
+  await observer.init(bus, undefined);
+  const visibilityEvents: boolean[] = [];
+  const windowsEvents: Array<{ windowCount: number; activeWindowId: AbjectId | null }> = [];
+  observer.on('changed', (msg: any) => {
+    const p = (msg.payload ?? {}) as { aspect?: string; value?: any };
+    if (p.aspect === 'visibility') visibilityEvents.push(Boolean(p.value));
+    if (p.aspect === 'windows') windowsEvents.push({ windowCount: p.value.windowCount, activeWindowId: p.value.activeWindowId });
+  });
+  await observer.call(view.id, 'addDependent', {});
+
+  try {
+    // Open 4 windows; W1 and W2 each have 2 tabs, W3 and W4 have 1 tab.
+    await view.show();
+    const w1 = ((await view.getState()) as any).windowId as AbjectId;
+    const w1s1 = ((await view.getState(w1)) as any).sessionId as AbjectId;
+    const w1t2 = await view.newTab(undefined, 'w1-extra', w1);
+    const w1s2 = w1t2.sessionId! as AbjectId;
+
+    const w2Res = await view.newWindow();
+    const w2 = w2Res.windowId!;
+    const w2s1 = w2Res.sessionId! as AbjectId;
+    const w2t2 = await view.newTab(undefined, 'w2-extra', w2);
+    const w2s2 = w2t2.sessionId! as AbjectId;
+
+    const w3Res = await view.newWindow();
+    const w3 = w3Res.windowId!;
+    const w3t1 = w3Res.tabId!;
+    const w3s1 = w3Res.sessionId! as AbjectId;
+
+    const w4Res = await view.newWindow();
+    const w4 = w4Res.windowId!;
+    const w4s1 = w4Res.sessionId! as AbjectId;
+
+    await until(async () => (windowsEvents.some(e => e.windowCount === 4) ? true : undefined), 'windows event for 4 windows');
+    assert.deepEqual(visibilityEvents, [true], 'visibility=true emitted once when opening the first window');
+    assert.equal(consent.records.size, 6);
+
+    // 1) Close W1 via closeWindow().
+    const c1 = await view.closeWindow(w1);
+    assert.equal(c1.success, true);
+    assert.equal(c1.windowId, w1);
+    assert.equal(c1.closedAll, false);
+    assert.ok(display.destroyed.includes(w1));
+    assert.ok(consent.closed.includes(w1s1) && consent.closed.includes(w1s2), 'both sessions in W1 closed');
+    assert.equal(consent.records.size, 4);
+    await until(async () => (windowsEvents.some(e => e.windowCount === 3) ? true : undefined), 'windows event after closeWindow(w1)');
+    assert.deepEqual(visibilityEvents, [true], 'closing a non-last window does not emit visibility=false');
+
+    // 2) Close W2 via windowCloseRequested.
+    await display.call(view.id, 'windowCloseRequested', { windowId: w2 });
+    assert.ok(display.destroyed.includes(w2));
+    assert.ok(consent.closed.includes(w2s1) && consent.closed.includes(w2s2), 'both sessions in W2 closed');
+    assert.equal(consent.records.size, 2);
+    assert.equal(view.windows().windowCount, 2);
+    await until(async () => (windowsEvents.some(e => e.windowCount === 2) ? true : undefined), 'windows event after windowCloseRequested(w2)');
+    assert.deepEqual(visibilityEvents, [true], 'visibility remains true while W3 and W4 are open');
+
+    // Surviving W4 shell still works cleanly.
+    await consent.writeTo(w4s1, "printf 'W4-STILL-LIVE\n'\n");
+    await until(async () => ((await consent.screenText(w4s1)).includes('W4-STILL-LIVE') ? true : undefined), 'W4 shell to stay live after W1/W2 closed');
+
+    // 3) Close W3 by closing its last tab.
+    const c3 = await view.closeTab(w3t1, w3);
+    assert.equal(c3.success, true);
+    assert.equal(c3.closedWindow, true);
+    assert.ok(display.destroyed.includes(w3));
+    assert.ok(consent.closed.includes(w3s1));
+    assert.equal(view.windows().windowCount, 1);
+    assert.equal(view.windows().activeWindowId, w4, 'activeWindowId shifts to the remaining window W4');
+    await until(async () => (windowsEvents.some(e => e.windowCount === 1) ? true : undefined), 'windows event after closing W3 last tab');
+    assert.deepEqual(visibilityEvents, [true], 'visibility still true while W4 remains open');
+
+    // 4) Close last window W4 -> emits visibility=false.
+    const c4 = await view.closeWindow(w4);
+    assert.equal(c4.success, true);
+    assert.equal(c4.closedAll, true);
+    assert.ok(display.destroyed.includes(w4));
+    assert.ok(consent.closed.includes(w4s1));
+    assert.equal(consent.records.size, 0);
+    assert.equal(((await view.getState()) as any).visible, false);
+    await until(async () => (visibilityEvents.length === 2 ? true : undefined), 'visibility=false when last window closes');
+    assert.deepEqual(visibilityEvents, [true, false], 'visibility=false emitted only when the last window closes');
+
+    // 5) Reopen two windows, then hide() closes all windows and emits visibility=false once.
+    await view.show();
+    await view.newWindow();
+    assert.equal(view.windows().windowCount, 2);
+    assert.equal(consent.records.size, 2);
+    await until(async () => (visibilityEvents.length === 3 ? true : undefined), 'visibility=true on reopen');
+    assert.equal(await view.hide(), true);
+    assert.equal(view.windows().windowCount, 0);
+    assert.equal(consent.records.size, 0, 'hide() closes every session across all windows');
+    await until(async () => (visibilityEvents.length === 4 ? true : undefined), 'visibility=false on hide()');
+    assert.deepEqual(visibilityEvents, [true, false, true, false]);
+  } finally {
+    await view.hide();
+  }
+});
+
+test('UI layout verification: strip controls, cascaded window bounds, and no horizontal overflow', async () => {
+  const bus = new MessageBus();
+  const display = await new Display().wire(bus);
+  const consent = await new Consent().wire(bus);
+  const view = new Harness(display, consent);
+  await view.init(bus, undefined);
+
+  try {
+    // Open 7 windows to verify +28px cascade, display clamping, and % 6 wraparound.
+    const openedIds: AbjectId[] = [];
+    await view.show();
+    openedIds.push(((await view.getState()) as any).windowId as AbjectId);
+    for (let i = 1; i < 7; i += 1) {
+      const r = await view.newWindow();
+      assert.equal(r.success, true);
+      openedIds.push(r.windowId!);
+    }
+
+    const rects = openedIds.map(id => display.windowSpecs.get(id)!.rect!);
+    const baseX = Math.max(20, Math.floor((display.displaySize.width - 900) / 2));
+    const baseY = Math.max(20, Math.floor((display.displaySize.height - 600) / 2));
+    assert.deepEqual(rects[0], { x: baseX, y: baseY, width: 900, height: 600 }, 'first window centers cleanly');
+    assert.equal(rects[1].x, rects[0].x + 28, 'second window cascades +28px in x');
+    assert.equal(rects[1].y, rects[0].y + 28, 'second window cascades +28px in y');
+    assert.equal(rects[2].x, rects[1].x + 28, 'third window cascades +28px in x');
+    assert.equal(rects[2].y, rects[1].y + 28, 'third window cascades +28px in y');
+    // Window 7 (index 6) wraps around modulo 6 back to baseX, baseY.
+    assert.equal(rects[6].x, rects[0].x, 'cascade wraps modulo 6 in x');
+    assert.equal(rects[6].y, rects[0].y, 'cascade wraps modulo 6 in y');
+    for (const r of rects) {
+      assert.ok(r.x >= 20 && r.y >= 20, 'window origin respects display margin');
+      assert.ok(r.x + r.width <= display.displaySize.width - 20, 'window right edge stays inside display');
+      assert.ok(r.y + r.height <= display.displaySize.height - 20, 'window bottom edge stays inside display');
+    }
+
+    // Inspect strip controls and layout geometry on window 1 (with 1 tab and then 3 tabs).
+    const w1 = openedIds[0];
+    const w2 = openedIds[1];
+    const newTab1 = display.buttonInWindow(w1, '+ New tab')!;
+    const newWin1 = display.buttonInWindow(w1, '+ Window')!;
+    const rename1 = display.buttonInWindow(w1, 'Rename')!;
+    const newWin2 = display.buttonInWindow(w2, '+ Window')!;
+    assert.ok(newTab1 && newWin1 && rename1, 'strip includes + New tab, + Window, and Rename buttons');
+    assert.notEqual(newWin1.id, newWin2.id, 'each window owns distinct strip button widgets');
+
+    const checkStripFits = (winId: AbjectId, expectedTabCount: number) => {
+      const strip = display.stripLayoutFor(winId)!;
+      assert.ok(strip, 'window has a strip layout');
+      const rect = display.windowSpecs.get(winId)!.rect!;
+      const innerStripW = rect.width - 12 - 12; // root margins (6+6) + strip margins (6+6)
+      const children = strip.layoutChildren;
+      const widgetIds = children.map(c => c.widgetId).filter(Boolean);
+      assert.ok(widgetIds.includes(display.buttonInWindow(winId, '+ New tab')!.id), 'strip contains + New tab');
+      assert.ok(widgetIds.includes(display.buttonInWindow(winId, '+ Window')!.id), 'strip contains + Window');
+      assert.ok(widgetIds.includes(display.buttonInWindow(winId, 'Rename')!.id), 'strip contains Rename');
+      // Each tab contributes a tab button + close button, plus 3 window actions (+ New tab, + Window, Rename).
+      assert.ok(widgetIds.length >= expectedTabCount * 2 + 3, 'strip holds every tab button, close button, and action button');
+      const spacing = typeof strip.fields.spacing === 'number' ? strip.fields.spacing : 4;
+      const fixedSum = children.reduce((sum, c) => sum + (typeof c.preferredSize?.width === 'number' ? c.preferredSize.width : 0), 0);
+      const totalW = fixedSum + spacing * Math.max(0, children.length - 1);
+      assert.ok(totalW <= innerStripW, `strip children (${totalW}px) must fit within inner strip width (${innerStripW}px) with no overflow`);
+      for (const c of children) {
+        if (typeof c.preferredSize?.height === 'number') {
+          assert.ok(c.preferredSize.height <= 44, 'strip child height fits within STRIP_H (44px)');
+        }
+      }
+    };
+
+    checkStripFits(w1, 1);
+    await view.newTab(undefined, 'tab-two', w1);
+    await view.newTab(undefined, 'tab-three', w1);
+    checkStripFits(w1, 3);
+
+    // Closing all windows resets cascade position so the next show() centers again.
+    await view.hide();
+    await view.show();
+    const freshId = ((await view.getState()) as any).windowId as AbjectId;
+    const freshRect = display.windowSpecs.get(freshId)!.rect!;
+    assert.equal(freshRect.x, baseX, 'cascade index resets after all windows close');
+    assert.equal(freshRect.y, baseY, 'cascade index resets after all windows close');
+  } finally {
+    await view.hide();
+  }
 });
