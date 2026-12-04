@@ -1,5 +1,24 @@
 [
   {
+    "version": "0.16.19",
+    "date": "2026-12-04",
+    "title": "Many Terminals, Live Video and Math",
+    "summary": "This release lets you open several terminal windows at once, show math properly in chat and documents, and stream live video into the desktop. It also fixes several Settings checkboxes that did nothing and makes the desktop app quit cleanly when shutdown hangs.",
+    "highlights": [
+      "Open as many terminal windows as you like, each with its own tabs; a terminal no longer shows up twice in the taskbar",
+      "Markdown now shows LaTeX math, both inline with the text and as display equations on their own lines",
+      "Live video streams can play inside the desktop, and you can now click and interact with objects in 3D scenes",
+      "Web viewer tabs keep their profile between sessions, so sign-ins and site settings are still there next time"
+    ],
+    "fixes": [
+      "Kill now stops an AI call even while its response is still arriving",
+      "Settings window checkboxes are read correctly again, so ticking or unticking one takes effect",
+      "Unticking remote UI in peer network settings now actually turns it off",
+      "If the desktop app hangs while quitting, a separate watchdog now makes sure it exits",
+      "Permissions keep track of where a request came from across registries, and task permissions without a tag are no longer lost"
+    ]
+  },
+  {
     "version": "0.16.18",
     "date": "2026-11-25",
     "title": "Quicker goals, lighter installs",
