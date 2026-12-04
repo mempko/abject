@@ -33,6 +33,15 @@ import type { ViewerVideoReply } from './video-encoder.js';
 const WEB_BROWSER_VIEWER_INTERFACE: InterfaceId = 'abjects:web-browser-viewer';
 
 /**
+ * Default persistent browser profile used for tabs the person opens in the
+ * viewer (via '+' or typing a URL into the address bar). Keeping these tabs
+ * under a named profile preserves cookies, logins, and site storage after
+ * closing a tab and opening a new one, while leaving other callers' ephemeral
+ * or explicitly profiled pages isolated.
+ */
+export const DEFAULT_VIEWER_PROFILE = 'default';
+
+/**
  * How long to wait for the person to answer the close confirmation.
  *
  * WidgetManager keeps a dialog up — and its own wait on DialogBroker open — for
@@ -1543,7 +1552,9 @@ export class WebBrowserViewer extends Abject {
     if (!page) {
       try {
         const { pageId } = await this.request<{ pageId: string }>(
-          request(this.id, this.webBrowserId, 'openPage', {})
+          request(this.id, this.webBrowserId, 'openPage', {
+            options: { profile: DEFAULT_VIEWER_PROFILE },
+          })
         );
         await this.refreshPageList();
         const idx = this.pages.findIndex((p) => p.pageId === pageId);
@@ -1580,7 +1591,9 @@ export class WebBrowserViewer extends Abject {
     this.addressDirty = false;
     try {
       const { pageId } = await this.request<{ pageId: string }>(
-        request(this.id, this.webBrowserId, 'openPage', {})
+        request(this.id, this.webBrowserId, 'openPage', {
+          options: { profile: DEFAULT_VIEWER_PROFILE },
+        })
       );
       await this.refreshPageList();
       const idx = this.pages.findIndex((p) => p.pageId === pageId);
