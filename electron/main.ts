@@ -18,6 +18,7 @@ import { liveInstance } from '../server/instance-file.js';
 import { stopBackend } from '../cli/backend.js';
 import { installCliCommand } from './cli-command.js';
 import { setupGpuFallback, type GpuFallback } from './gpu-fallback.js';
+import { armQuitWatchdog } from './quit-watchdog.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -281,6 +282,8 @@ let quitting = false;
 app.on('before-quit', (event) => {
   if (quitting) return;
   quitting = true;
+  // Every bound below is a timer on this thread; this one is not.
+  armQuitWatchdog();
   event.preventDefault();
   void flushOpenSessions().finally(releaseAndQuit);
 });

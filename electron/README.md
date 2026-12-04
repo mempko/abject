@@ -54,7 +54,19 @@ desktop edition of the Node backend (compiled to `dist-server/` by
   - Quitting: flush the open windows' sessions (at most 1 s), kill Electron's
     own child processes, run the backend's `backendShutdown` (at most 5 s),
     then let Electron quit; `will-quit` kills children again and calls
-    `app.exit(0)` after 1.5 s.
+    `app.exit(0)` after 1.5 s. Those bounds are all timers on the main
+    thread, so `before-quit` also arms `quit-watchdog.ts`.
+- **quit-watchdog.ts**: the deadline that does not depend on the main
+  thread. A quit can wedge it in native code (Dec 2026: a quit during
+  startup sat in a futex wait with the pool's worker threads alive), and then
+  no timer runs, the process outlives its window, and a GPU-fallback
+  relaunch waiting for it never starts. `armQuitWatchdog()` starts a detached
+  `/bin/sh` that, if this process is still alive 15 s after quitting began,
+  SIGKILLs it and its Electron descendants, the processes running the same
+  binary (the zygotes, which hold the AppImage mount, included). Other
+  children, the watchdog itself and a pending GPU-fallback relaunch, are left
+  alone. A quit that finishes in time leaves it nothing to do. macOS (no
+  /proc) kills only the process; not on Windows.
 - **gpu-fallback.ts**: software rendering when the GPU fails. The desktop
   draws with WebGL2, and Chromium turns WebGL off for the session after three
   GPU-process crashes (a graphics driver updated without a reboot does this),
