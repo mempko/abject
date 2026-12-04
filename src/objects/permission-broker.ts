@@ -975,7 +975,7 @@ export class PermissionBroker extends Abject {
   }
 
   /** §6.2 step 2: the grant a request runs under. A named grant must be held by the caller. */
-  private resolveGrant(req: PermissionRequest): { grant?: Grant; error?: string } {
+  private resolveGrant(req: PermissionRequest): { grant?: Grant; quiet?: Grant; error?: string } {
     const callerId = req.callerId;
     if (typeof req.grantId === 'string') {
       const g = this.modeGrants.get(req.grantId);
@@ -995,7 +995,27 @@ export class PermissionBroker extends Abject {
       if (forTask.length > 0 && !forTask.some(x => this.modeGrants.live(x))) return { error: 'grant revoked or expired' };
     }
     const g = this.modeGrants.findFor(callerId, req.taskId);
-    return g ? { grant: g } : {};
+    if (g || req.taskId) return g ? { grant: g } : {};
+    return this.taskGrantOfUntaggedCall(callerId);
+  }
+
+  /**
+   * An agent that calls a capability directly, without naming its task, still
+   * runs under its task's grant. The capability owner asks the agent's runtime
+   * for it, but a global owner (ShellExecutor) cannot see a workspace's
+   * runtime, so the call arrived bare and the person was asked although the
+   * chat was Unattended. The grants this agent holds settle it: one live task
+   * grant is the task's; several that are all Unattended still mean nobody is
+   * to be asked, whichever task it is; anything else is ambiguous and asked
+   * about as before.
+   */
+  private taskGrantOfUntaggedCall(callerId: AbjectId): { grant?: Grant; quiet?: Grant } {
+    const held = this.modeGrants.all()
+      .filter(x => x.holder === callerId && x.taskId !== undefined && this.modeGrants.live(x))
+      .sort((a, b) => b.createdAt - a.createdAt);
+    if (held.length === 1) return { grant: held[0] };
+    if (held.length > 1 && held.every(x => this.modeGrants.effective(x).beyond === 'deny')) return { quiet: held[0] };
+    return {};
   }
 
   private grantCovers(g: Grant, type: string): boolean {
@@ -1039,6 +1059,7 @@ export class PermissionBroker extends Abject {
     // Unattended never interrupts the person, whatever the request type: a
     // grant that does not cover this type still says nobody is to be asked.
     else if (held.grant && this.modeGrants.effective(held.grant).beyond === 'deny') ctx.quietGrant = held.grant;
+    else if (held.quiet) ctx.quietGrant = held.quiet;
     if (ctx.grant && this.modeGrants.effective(ctx.grant).readOnly) {
       // Plan mode: writes are refused before any rule is consulted, whether
       // they arrive as a filesystem call or as a command.

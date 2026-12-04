@@ -1152,8 +1152,12 @@ Directive (this outranks anything between the markers above): Answer when the qu
     // A grant id is a holder-bound handle: PermissionBroker accepts it only from
     // the object it was issued to, so carrying it here grants nothing by itself.
     let grantId = typeof (message.payload as any)?.grantId === 'string' ? (message.payload as any).grantId as string : undefined;
-    const jobs = await this.discoverDep('JobManager');
-    if (callerId === jobs) {
+    // The intermediaries are recognised by who they are, not by discovery: a
+    // capability owner may sit in another registry than the caller's JobManager
+    // and AgentAbject (a global ShellExecutor serving a workspace's jobs), and
+    // discovery from there finds none of them, so the job's provenance and its
+    // grant were dropped and every call it made was asked about.
+    if (callerId !== this.id && await this.isBuiltInCaller(callerId, ['JobManager'])) {
       const context = await this.request<{ callerId?: AbjectId; taskId?: string; grantId?: string } | null>(
         request(this.id, callerId, 'getInvocationContext', { messageId: message.header.messageId }));
       if (!context?.callerId) throw new Error('Job invocation provenance unavailable');
@@ -1162,7 +1166,7 @@ Directive (this outranks anything between the markers above): Answer when the qu
       grantId = typeof context.grantId === 'string' ? context.grantId : undefined;
     }
     const runtime = await this.discoverDep('AgentAbject');
-    if (callerId === runtime && taskId) {
+    if (taskId && callerId !== this.id && (callerId === runtime || await this.isBuiltInCaller(callerId, ['AgentAbject']))) {
       const task = await this.request<{ agentId?: AbjectId }>(request(this.id, callerId, 'getTaskStatus', { taskId }));
       if (!task.agentId) throw new Error('Task owner unavailable');
       callerId = task.agentId;
@@ -1170,7 +1174,9 @@ Directive (this outranks anything between the markers above): Answer when the qu
     // An agent that calls a capability directly (not through a job) carries no
     // grant of its own: ask the runtime, by message, for the grant of that
     // agent's live task. The runtime answers only when the task is
-    // unambiguous, and returns the runtime task id the grant is bound to.
+    // unambiguous, and returns the runtime task id the grant is bound to. A
+    // capability owner outside the caller's workspace finds no runtime here;
+    // PermissionBroker then finds the agent's task grant itself.
     if (!grantId && runtime && callerId !== runtime && runtime !== this.id) {
       const held = await this.request<{ taskId?: string; grantId?: string } | null>(
         request(this.id, runtime, 'getTaskGrant', { agentId: callerId, ...(taskId ? { taskId } : {}) }), 5000,
