@@ -69,7 +69,7 @@ port.on('message', async (data: { type: string; [key: string]: unknown }) => {
       const wsPort = data.port as MessagePort;
 
       if ((portName === 'ws-relay' || portName === 'webrtc-relay') && backendUI) {
-        const transport = new MessagePortUITransport(wsPort);
+        const transport = new MessagePortUITransport(wsPort, { video: portName === 'webrtc-relay' });
         const queue = pendingMeta.get(portName);
         const meta = queue?.shift() ?? { kind: portName === 'webrtc-relay' ? 'webrtc' : 'websocket' };
         if (queue && queue.length === 0) pendingMeta.delete(portName);

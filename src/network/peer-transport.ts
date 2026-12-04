@@ -34,7 +34,7 @@ import { Log } from '../core/timed-log.js';
 // strings — they predate the session key anyway.
 //
 // Complete frame:
-//   byte 0:        type (0x01–0x04 — see FRAME_* below)
+//   byte 0:        type (0x01–0x04 or 0x06 — see FRAME_* below)
 //   bytes 1–12:    IV (12 bytes for AES-GCM)
 //   bytes 13+:     ciphertext (compressed-then-encrypted if type even)
 //
@@ -52,6 +52,7 @@ const FRAME_ENC_MSG_GZ    = 0x02; // encrypted AbjectMessage, plaintext deflate-
 const FRAME_ENC_RAW       = 0x03; // encrypted raw UI payload, plaintext uncompressed
 const FRAME_ENC_RAW_GZ    = 0x04; // encrypted raw UI payload, plaintext deflate-compressed
 const FRAME_CHUNK         = 0x05;
+const FRAME_ENC_VIDEO     = 0x06; // encrypted UI video, never compressed again
 const COMPRESS_THRESHOLD  = 256;  // bytes — skip deflate for small payloads
 
 const log = new Log('PeerTransport');
@@ -61,6 +62,8 @@ const MAX_CHUNK_SIZE = 200_000; // 200KB per chunk (safe under 256KB SCTP limit)
 const CHUNK_REASSEMBLY_TIMEOUT = 30_000; // 30s to receive all chunks
 const CHUNK_REASSEMBLY_WARN_AT = 8_000;  // warn after 8s if still waiting
 const CONNECTION_TIMEOUT = 20_000; // 20s max to establish DataChannel
+const VIDEO_CHANNEL = 'abjects-video'; // label of the second DataChannel (see sendVideo)
+const VIDEO_CHANNEL_TIMEOUT = 5_000; // after this, video uses the main channel
 
 // Epochs are receiver-local and peer-scoped rather than transport-instance
 // scoped: PeerRegistry may replace a PeerTransport object during reconnect.
@@ -95,6 +98,9 @@ export class PeerTransport extends Transport {
 
   private peerConnection?: RTCPeerConnection;
   private dataChannel?: RTCDataChannel;
+  private videoChannel?: RTCDataChannel;
+  /** Where video is sent, settled by the first sendVideo of a session. */
+  private videoRoute?: Promise<RTCDataChannel>;
   private signalingClient: SignalingRelay;
   private localPublicSigningKey: string;
   private localPublicExchangeKey: string;
@@ -300,6 +306,7 @@ export class PeerTransport extends Transport {
       this.dataChannel.close();
       this.dataChannel = undefined;
     }
+    this.dropVideoChannel();
 
     if (this.peerConnection) {
       this.peerConnection.oniceconnectionstatechange = null;
@@ -342,6 +349,7 @@ export class PeerTransport extends Transport {
       dc.onmessage = null;
       dc.close();
     }
+    this.dropVideoChannel();
     if (this.peerConnection) {
       const pc = this.peerConnection;
       this.peerConnection = undefined;
@@ -413,9 +421,8 @@ export class PeerTransport extends Transport {
    * a noexcept native frame and terminate the process) lands on a single
    * catchable path. Triggers a clean disconnect on any failure.
    */
-  private trySend(data: string | Uint8Array<ArrayBuffer>): boolean {
+  private trySend(data: string | Uint8Array<ArrayBuffer>, dc = this.dataChannel): boolean {
     try {
-      const dc = this.dataChannel;
       if (!dc || dc.readyState !== 'open') return false;
       // Branched call: RTCDataChannel.send is overloaded per payload type
       // and rejects a string | Uint8Array union.
@@ -460,6 +467,112 @@ export class PeerTransport extends Transport {
 
   private rawMessageHandler?: (data: Uint8Array) => void;
 
+  // ── Video ─────────────────────────────────────────────────────────────
+
+  /**
+   * Send UI video. It has a DataChannel of its own, so a lost packet of
+   * video holds up only video. Video stays in order with video, and not
+   * with anything else, so each payload must stand alone.
+   *
+   * Send it only to a peer known to understand it: an older one takes any
+   * second channel for its main one. If the channel does not open, video
+   * uses the main channel for the rest of the session.
+   */
+  async sendVideo(data: Uint8Array): Promise<void> {
+    precondition(this.sessionKey !== undefined, 'Session key not established');
+    const session = this.authenticatedSession;
+    const run = this.videoSendChain.then(async () => {
+      const channel = await (this.videoRoute ??= this.openVideoChannel());
+      // Meant for a session that has ended: the next one starts afresh.
+      if (!this.sessionKey || this.authenticatedSession !== session) return;
+      const { iv, ciphertext } = await aesEncryptBytes(this.sessionKey, data);
+      if (this.authenticatedSession !== session) return;
+      this.sendFrame(FRAME_ENC_VIDEO, iv, ciphertext, channel);
+    });
+    this.videoSendChain = run.catch(() => { /* the caller sees the error via `run` */ });
+    return run;
+  }
+
+  /** Register a handler for what the peer sent with sendVideo. */
+  onVideoMessage(handler: (data: Uint8Array) => void): void {
+    this.videoMessageHandler = handler;
+  }
+
+  private videoMessageHandler?: (data: Uint8Array) => void;
+  private videoSendChain: Promise<void> = Promise.resolve();
+  private videoRecvChain: Promise<void> = Promise.resolve();
+
+  /** Open the video channel; resolves to it, or to the main one if it does not open in time. */
+  private openVideoChannel(): Promise<RTCDataChannel> {
+    const main = this.dataChannel;
+    precondition(main !== undefined && this.peerConnection !== undefined, 'DataChannel not open');
+    return new Promise((resolve) => {
+      let channel: RTCDataChannel | undefined;
+      const fallBack = (why: string) => {
+        clearTimeout(timer);
+        if (channel) { channel.onopen = null; channel.onclose = null; channel.onerror = null; channel.close(); }
+        log.warn(`no video channel to ${this.remotePeerId.slice(0, 16)} (${why}); video uses the main channel`);
+        resolve(main);
+      };
+      const timer = setTimeout(() => fallBack('it did not open in time'), VIDEO_CHANNEL_TIMEOUT);
+      try {
+        channel = this.peerConnection!.createDataChannel(VIDEO_CHANNEL, { ordered: true });
+      } catch (err) {
+        fallBack(err instanceof Error ? err.message : String(err));
+        return;
+      }
+      const opened = channel;
+      opened.onclose = () => fallBack('it closed');
+      opened.onerror = () => fallBack('it failed');
+      opened.onopen = () => {
+        clearTimeout(timer);
+        if (this.dataChannel !== main) { opened.onclose = null; opened.close(); resolve(main); return; }
+        this.useVideoChannel(opened);
+        resolve(opened);
+      };
+    });
+  }
+
+  /** Both ends: receive on the video channel, and end the session if it closes. */
+  private useVideoChannel(channel: RTCDataChannel): void {
+    const session = this.authenticatedSession;
+    this.videoChannel = channel;
+    try { channel.binaryType = 'arraybuffer'; } catch { /* not supported on this stack */ }
+    channel.onerror = null;
+    // What was on its way is lost, and the sender would wait for it for
+    // ever. Reconnecting sends everything again.
+    channel.onclose = () => {
+      if (this.videoChannel !== channel || this.authenticatedSession !== session) return;
+      this.disconnectCurrentSession('Video channel closed');
+    };
+    channel.onmessage = (event) => {
+      if (this.videoChannel !== channel) return;
+      const d = event.data as unknown;
+      const bytes = d instanceof ArrayBuffer ? new Uint8Array(d)
+        : ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength)
+          : undefined;
+      const main = this.dataChannel;
+      if (!bytes || !main) return;
+      // A chain of its own: decrypting a large picture does not hold up the
+      // desktop's messages.
+      this.videoRecvChain = this.videoRecvChain.then(async () => {
+        if (this.videoChannel === channel) await this.handleIncomingBinary(bytes, main, true);
+      });
+    };
+  }
+
+  private dropVideoChannel(): void {
+    const channel = this.videoChannel;
+    this.videoChannel = undefined;
+    this.videoRoute = undefined;
+    this.videoSendChain = Promise.resolve();
+    this.videoRecvChain = Promise.resolve();
+    if (!channel) return;
+    channel.onclose = null;
+    channel.onmessage = null;
+    channel.close();
+  }
+
   /**
    * Internal: compress (if worthwhile) → encrypt → frame → chunk → send.
    * Encrypted payloads ride as binary Uint8Array frames over the DataChannel;
@@ -490,13 +603,18 @@ export class PeerTransport extends Transport {
       ? (compressed ? FRAME_ENC_RAW_GZ : FRAME_ENC_RAW)
       : (compressed ? FRAME_ENC_MSG_GZ : FRAME_ENC_MSG);
 
+    this.sendFrame(type, iv, ciphertext);
+  }
+
+  /** Send one encrypted frame, in chunks when it is too large for one message. */
+  private sendFrame(type: number, iv: Uint8Array, ciphertext: Uint8Array, channel = this.dataChannel): void {
     const frame = new Uint8Array(1 + iv.byteLength + ciphertext.byteLength);
     frame[0] = type;
     frame.set(iv, 1);
     frame.set(ciphertext, 1 + iv.byteLength);
 
     if (frame.byteLength <= MAX_CHUNK_SIZE) {
-      if (!this.trySend(frame)) {
+      if (!this.trySend(frame, channel)) {
         throw new Error('DataChannel send failed');
       }
       return;
@@ -514,11 +632,12 @@ export class PeerTransport extends Transport {
       dv.setUint16(5, i, false);
       dv.setUint16(7, total, false);
       chunkFrame.set(slice, 9);
-      if (!this.trySend(chunkFrame)) {
+      if (!this.trySend(chunkFrame, channel)) {
         throw new Error(`DataChannel send failed mid-chunk (${i + 1}/${total})`);
       }
     }
-    log.info(`sent ${total} chunks (${frame.byteLength} bytes binary) to ${this.remotePeerId.slice(0, 16)}`);
+    // Video does this many times a second.
+    if (type !== FRAME_ENC_VIDEO) log.info(`sent ${total} chunks (${frame.byteLength} bytes binary) to ${this.remotePeerId.slice(0, 16)}`);
   }
 
   /**
@@ -628,6 +747,12 @@ export class PeerTransport extends Transport {
     // Callee side: handle incoming DataChannel
     pc.ondatachannel = (event) => {
       if (this.peerConnection !== pc) return;
+      if (event.channel.label === VIDEO_CHANNEL) {
+        // Opened by the peer once the session is up, never before.
+        if (this.authenticatedSession && !this.videoChannel) this.useVideoChannel(event.channel);
+        else event.channel.close();
+        return;
+      }
       this.dataChannel = event.channel;
       this.setupDataChannel(event.channel);
     };
@@ -798,9 +923,12 @@ export class PeerTransport extends Transport {
   /**
    * Handle an incoming binary DataChannel frame — see FRAME_* layout at the
    * top of this file. Reassembles chunks, decrypts, decompresses, and
-   * dispatches via onMessage (AbjectMessage) or onRawMessage (UI bytes).
+   * dispatches via onMessage (AbjectMessage), onRawMessage (UI bytes) or
+   * onVideoMessage. `dc` is always the main channel, whose session this is;
+   * `videoOnly` marks a frame from the video channel, where only video is
+   * taken: the rest must keep the main channel's order.
    */
-  private async handleIncomingBinary(frame: Uint8Array, dc: RTCDataChannel): Promise<void> {
+  private async handleIncomingBinary(frame: Uint8Array, dc: RTCDataChannel, videoOnly = false): Promise<void> {
     try {
       const session = this.currentSessionFor(dc);
       if (!session) return;
@@ -810,12 +938,13 @@ export class PeerTransport extends Transport {
       if (type === FRAME_CHUNK) {
         const reassembled = this.handleChunk(frame);
         if (!reassembled) return;
-        await this.handleIncomingBinary(reassembled, dc);
+        await this.handleIncomingBinary(reassembled, dc, videoOnly);
         return;
       }
 
-      if (type !== FRAME_ENC_MSG && type !== FRAME_ENC_MSG_GZ
-          && type !== FRAME_ENC_RAW && type !== FRAME_ENC_RAW_GZ) {
+      if (videoOnly ? type !== FRAME_ENC_VIDEO
+        : type !== FRAME_ENC_MSG && type !== FRAME_ENC_MSG_GZ
+          && type !== FRAME_ENC_RAW && type !== FRAME_ENC_RAW_GZ && type !== FRAME_ENC_VIDEO) {
         log.warn(`unknown binary frame type 0x${type.toString(16)} from ${this.remotePeerId.slice(0, 16)}`);
         return;
       }
@@ -833,6 +962,10 @@ export class PeerTransport extends Transport {
       // decompression, lease, or dispatch mutation in case reconnect won.
       if (!this.isCurrentSession(dc, session)) return;
       this.refreshAuthenticatedLease(dc, session);
+      if (type === FRAME_ENC_VIDEO) {
+        this.videoMessageHandler?.(plaintext);
+        return;
+      }
       if (type === FRAME_ENC_MSG_GZ || type === FRAME_ENC_RAW_GZ) {
         plaintext = inflateSync(plaintext);
       }
@@ -906,7 +1039,7 @@ export class PeerTransport extends Transport {
       out.set(part, off);
       off += part.byteLength;
     }
-    log.info(`reassembled ${entry.total} chunks (${out.byteLength} bytes binary) from ${this.remotePeerId.slice(0, 16)}`);
+    if (out[0] !== FRAME_ENC_VIDEO) log.info(`reassembled ${entry.total} chunks (${out.byteLength} bytes binary) from ${this.remotePeerId.slice(0, 16)}`);
     return out;
   }
 
@@ -1034,6 +1167,7 @@ export class PeerTransport extends Transport {
       return;
     }
     this.stopPing();
+    this.dropVideoChannel();
     for (const [, entry] of this.pendingChunks) {
       clearTimeout(entry.timer);
       clearTimeout(entry.warnTimer);

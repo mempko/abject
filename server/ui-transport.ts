@@ -47,12 +47,46 @@ export function postUIWireData(
   }
 }
 
+/** A video frame (UITransport.sendVideo) crossing a MessagePort. */
+interface VideoEnvelope {
+  video: Uint8Array;
+}
+
+/** Post a video frame across a MessagePort, marked so that the far side sends it as video. */
+export function postUIVideo(
+  port: { postMessage(value: unknown, transferList?: readonly unknown[]): void },
+  data: Uint8Array,
+): void {
+  const envelope: VideoEnvelope = { video: data };
+  const whole = data.byteOffset === 0 && data.byteLength === data.buffer.byteLength
+    && !(data.buffer instanceof SharedArrayBuffer);
+  port.postMessage(envelope, whole ? [data.buffer] : []);
+}
+
+/** Send on what a MessagePort delivered: video as video, the rest as it is. */
+export function forwardUIData(
+  data: unknown,
+  transport: { send(data: UIWireData): void; sendVideo?(data: Uint8Array): void },
+): void {
+  const video = (data as Partial<VideoEnvelope> | null)?.video;
+  if (video instanceof Uint8Array) transport.sendVideo?.(video);
+  else transport.send(toUIWireData(data));
+}
+
 /**
  * Transport interface for BackendUI ↔ FrontendClient communication.
  */
 export interface UITransport {
   /** Send a wire frame (or pre-auth JSON string) to the frontend. */
   send(data: UIWireData): void;
+
+  /**
+   * Send a self-contained wire frame of video on a channel of its own, in
+   * order with other video but not with send(). Only transports that have
+   * such a channel have this, and only a client that said it listens on
+   * one is sent any.
+   */
+  sendVideo?(data: Uint8Array): void;
 
   /** Register a handler for incoming payloads. */
   onMessage(handler: (data: UIWireData) => void): void;
@@ -134,9 +168,16 @@ export function normalizeWsPayload(raw: Buffer | ArrayBuffer | Buffer[], isBinar
 export class MessagePortUITransport implements UITransport {
   private port: MessagePort;
   private _closed = false;
+  /** Only when what is at the far end of the relay has a video channel (see forwardUIData). */
+  readonly sendVideo?: (data: Uint8Array) => void;
 
-  constructor(port: MessagePort) {
+  constructor(port: MessagePort, options: { video?: boolean } = {}) {
     this.port = port;
+    if (options.video) {
+      this.sendVideo = (data) => {
+        if (!this._closed) postUIVideo(this.port, data);
+      };
+    }
   }
 
   send(data: UIWireData): void {

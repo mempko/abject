@@ -244,9 +244,9 @@ Plain functions, used by launchers before any object exists.
 - **version.ts**: `abjectVersion()`: `__ABJECT_VERSION__`, baked in by
   `build-server.mjs`, or `package.json` in a source run.
 
-### backend-ui.ts, ui-transport.ts, ws-protocol.ts
+### backend-ui.ts, video-streams.ts, ui-transport.ts, ws-protocol.ts
 
-Desktop only; the headless bundle check forbids all three.
+Desktop only; the headless bundle check forbids them.
 
 - **backend-ui.ts**: `BackendUI`, the display server. Implements the
   `abjects:ui` interface (registered as `UIServer`) and forwards surfaces,
@@ -263,11 +263,28 @@ Desktop only; the headless bundle check forbids all three.
   captures: `captureScreenshot` only for the owner (Screenshot forwards
   `onBehalfOf`), `captureDesktop` refused while one is on the active desktop,
   `listWindows` untitled, synthetic input only from the surface and its
-  owner. Clients render them as usual.
+  owner. Clients render them as usual. Pressing a scene node in a window
+  focuses and raises the window. A `focusable` node then takes keys and
+  pasted text until something else gets the focus. `openUrl` opens on the
+  screen last clicked or typed on.
+- **video-streams.ts**: `VideoStreams`, live video any abject can send
+  (`openVideoStream`, `sendVideo`, `closeVideoStream`; the web viewer does).
+  A stream belongs to the object that opened it and closes with it. Each
+  screen acknowledges what it takes (`videoAck`); one that falls behind gets
+  no video until it has caught up, and then the owner is asked for a key
+  frame (`videoKeyFrameNeeded`). Screens say which codecs they decode
+  (`videoProbe`, `videoDecodes`), and `videoScreensChanged` tells owners, who
+  can send different screens different encodings (`screens`). Paired browsers
+  get video on a DataChannel of its own, others among the other frames. The
+  older `viewerVideoChunk` still works, with none of this. Video must not be
+  sent to a channel a client did not ask for in `hello`: older clients would
+  take it for their main one.
 - **ui-transport.ts**: the `UITransport` abstraction over a client
   connection: `WebSocketUITransport` (main thread) and
   `MessagePortUITransport` (in the UI worker), plus helpers that pass binary
-  frames across ports without copying.
+  frames across ports without copying. `sendVideo` exists where the far end
+  has a video channel; `postUIVideo` and `forwardUIData` carry it across the
+  ports between.
 - **ws-protocol.ts**: the message types between BackendUI and the browser
   client. `BackendToFrontendMsg` (surfaces, draw batches, scene ops, focus,
   cursor, clipboard, file pickers, captures, audio, speech, media and video,

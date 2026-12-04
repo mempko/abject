@@ -284,8 +284,15 @@ export class WebBrowserViewer extends Abject {
   private lastFrameSeq?: number;
   /** Set when the picture on screen can no longer be patched (resync). */
   private needsKeyFrame = false;
-  /** Decoder stream id the client uses for this viewer's live page picture. */
-  private readonly videoStreamId = 'viewer-page';
+  /** This window's video stream, opened for its first picture and closed with it. */
+  private videoStreamId?: string;
+  /**
+   * How often UIServer asked for a key frame, and how many of those asks one
+   * has answered. Counted, because an ask can arrive while a poll that began
+   * before it is still under way.
+   */
+  private keyFrameAsks = 0;
+  private keyFrameAsksMet = 0;
   /** Poll cadence for the change-driven feed, and the key-frame cadence. */
   private framePollMs = DEFAULT_FRAME_POLL_MS;
   private keyFrameIntervalMs = DEFAULT_KEY_FRAME_INTERVAL_MS;
@@ -517,6 +524,13 @@ export class WebBrowserViewer extends Abject {
     });
 
     this.on('windowCloseRequested', async () => { await this.hide(); });
+
+    // A screen joined, or caught up after falling behind.
+    this.on('videoKeyFrameNeeded', async (msg: AbjectMessage) => {
+      const { streamId } = msg.payload as { streamId: string };
+      if (streamId !== this.videoStreamId || msg.routing.from !== await this.requireDep('UIServer')) return;
+      this.keyFrameAsks += 1;
+    });
 
     this.on('changed', async (msg: AbjectMessage) => {
       const { aspect, value } = msg.payload as { aspect: string; value?: unknown };
@@ -758,6 +772,10 @@ export class WebBrowserViewer extends Abject {
         windowId: this.windowId,
       })
     );
+
+    const streamId = this.videoStreamId;
+    this.videoStreamId = undefined;
+    if (streamId) await this.closeVideoStream(streamId);
 
     this.windowId = undefined;
     this.rootLayoutId = undefined;
@@ -1646,6 +1664,29 @@ export class WebBrowserViewer extends Abject {
     }
   }
 
+  /** This window's video stream, or undefined when the window closed meanwhile. */
+  private async ensureVideoStream(uiServerId: AbjectId): Promise<string | undefined> {
+    if (this.videoStreamId) return this.videoStreamId;
+    const windowId = this.windowId;
+    const { streamId } = await this.request<{ streamId: string }>(
+      request(this.id, uiServerId, 'openVideoStream', {})
+    );
+    if (!windowId || this.windowId !== windowId) {
+      await this.closeVideoStream(streamId);
+      return undefined;
+    }
+    this.videoStreamId = streamId;
+    return streamId;
+  }
+
+  private async closeVideoStream(streamId: string): Promise<void> {
+    try {
+      await this.request(
+        request(this.id, await this.requireDep('UIServer'), 'closeVideoStream', { streamId })
+      );
+    } catch { /* it goes with this object */ }
+  }
+
   private async doRefreshFrame(): Promise<void> {
     if (!this.canvasId) return;
     const page = this.pages[this.selectedPageIndex];
@@ -1660,7 +1701,8 @@ export class WebBrowserViewer extends Abject {
       return;
     }
 
-    const forceKey = this.needsKeyFrame;
+    const keyFrameAsks = this.keyFrameAsks;
+    const forceKey = this.needsKeyFrame || keyFrameAsks !== this.keyFrameAsksMet;
 
     try {
       // Available draw area, read before the pixels are asked for so the encode
@@ -1738,6 +1780,10 @@ export class WebBrowserViewer extends Abject {
       this.lastTransform = { drawX, drawY, drawW: dw, drawH: dh, shotW, shotH };
       const fit = { drawX, drawY, drawW: dw, drawH: dh };
 
+      const uiServerId = await this.requireDep('UIServer');
+      const videoStreamId = await this.ensureVideoStream(uiServerId);
+      if (!videoStreamId) return;
+
       // Register the region the decoded stream paints, and re-emit it when the
       // geometry or the control border changes. The compositor contain-fits the
       // decoded frame into this rect, so one videoFrame command is all the
@@ -1755,7 +1801,7 @@ export class WebBrowserViewer extends Abject {
         commands.push({
           type: 'videoFrame',
           params: {
-            videoId: this.videoStreamId,
+            videoId: videoStreamId,
             x: drawX, y: drawY, width: dw, height: dh,
             hidden: false,
           },
@@ -1776,15 +1822,14 @@ export class WebBrowserViewer extends Abject {
       }
 
       // Hand the packets to the browser, which decodes them with WebCodecs.
-      const uiServerId = await this.requireDep('UIServer');
-      await this.request(request(this.id, uiServerId, 'viewerVideoChunk', {
-        videoId: this.videoStreamId,
+      await this.request(request(this.id, uiServerId, 'sendVideo', {
+        streamId: videoStreamId,
         codec: reply.codec,
         width: reply.width,
         height: reply.height,
-        key: reply.key,
         chunks: reply.chunks,
       }));
+      if (reply.key) this.keyFrameAsksMet = keyFrameAsks;
 
       this.frameStats.updatesSent += 1;
       this.frameStats.bytesSent += reply.chunks.reduce((n, c) => n + c.data.length, 0);

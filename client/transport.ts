@@ -27,6 +27,13 @@ export interface ClientTransport {
   /** Register the incoming-message handler. Replaces any prior handler. */
   onMessage(handler: (data: string | Uint8Array) => void): void;
 
+  /**
+   * Register the handler for video the backend sends on a channel of its
+   * own: self-contained wire frames, in order with each other only. Only
+   * transports that have such a channel have this.
+   */
+  onVideo?(handler: (data: Uint8Array) => void): void;
+
   /** Fires every time the channel is (re)opened and ready for app data. */
   onOpen(handler: () => void): void;
 

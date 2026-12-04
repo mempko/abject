@@ -365,11 +365,11 @@ export interface VideoControlMsg extends WsEnvelope {
 }
 
 /**
- * Encoded video packets for a live stream the client decodes itself. The
- * viewer's page picture travels this way: VP8 chunks the browser hands to
- * WebCodecs' VideoDecoder, which is a real codec rather than a patch protocol
- * the client has to reassemble. `key` restarts decoding; `codec` is the
- * VideoDecoder codec string ('vp8').
+ * Encoded video packets for a live stream the client decodes itself with
+ * WebCodecs' VideoDecoder: the web viewer's page picture, or any stream an
+ * abject opened. `key` restarts decoding; `codec` is the VideoDecoder codec
+ * string. VP8 cannot say which colours it holds: they are BT.709, limited
+ * range.
  */
 export interface ViewerVideoChunkMsg extends WsEnvelope {
   type: 'viewerVideoChunk';
@@ -380,6 +380,23 @@ export interface ViewerVideoChunkMsg extends WsEnvelope {
   height: number;
   key: boolean;
   chunks: Array<{ type: 'key' | 'delta'; timestamp: number; data: Uint8Array }>;
+  /**
+   * Counts this client's packets across all streams; acknowledged with
+   * VideoAckMsg. Absent on the older route, which nothing acknowledges.
+   */
+  seq?: number;
+}
+
+/** A stream was closed: its decoder and last picture can go. */
+export interface VideoStreamClosedMsg extends WsEnvelope {
+  type: 'videoStreamClosed';
+  videoId: string;
+}
+
+/** Which of these can the client decode? Answered with VideoDecodesMsg. */
+export interface VideoProbeMsg extends WsEnvelope {
+  type: 'videoProbe';
+  codecs: string[];
 }
 
 /**
@@ -461,6 +478,8 @@ export type BackendToFrontendMsg =
   | VideoSetupMsg
   | VideoControlMsg
   | ViewerVideoChunkMsg
+  | VideoStreamClosedMsg
+  | VideoProbeMsg
   | AuthRequiredMsg
   | AuthNotRequiredMsg
   | AuthResultMsg;
@@ -770,6 +789,13 @@ export interface HelloMsg extends WsEnvelope {
     userAgent: string;
     /** A phone (see DisplayResizedMsg.mobile). Absent on older bundles: treated as a desktop. */
     mobile?: boolean;
+    /** Video support. Absent on older bundles: they get every packet, on the main channel. */
+    video?: {
+      /** It answers packets that carry a `seq` with VideoAckMsg. */
+      acks: boolean;
+      /** Its transport takes video on a channel of its own. */
+      channel: boolean;
+    };
   };
 }
 
@@ -873,6 +899,21 @@ export interface FrameAckMsg extends WsEnvelope {
 }
 
 /**
+ * The client has taken these video packets (ViewerVideoChunkMsg.seq). One
+ * whose decoder is full waits, so a slow decoder counts like a slow link.
+ */
+export interface VideoAckMsg extends WsEnvelope {
+  type: 'videoAck';
+  seqs: number[];
+}
+
+/** The answer to VideoProbeMsg: each codec string, and whether it decodes here. */
+export interface VideoDecodesMsg extends WsEnvelope {
+  type: 'videoDecodes';
+  codecs: Record<string, boolean>;
+}
+
+/**
  * A draw command referenced an `abx:sha256:` image the client no longer has
  * cached (eviction). The backend re-sends the ImageBlobMsg.
  */
@@ -907,6 +948,8 @@ export interface FileUploadMsg extends WsEnvelope {
 export type FrontendToBackendMsg =
   | InputMsg
   | FrameAckMsg
+  | VideoAckMsg
+  | VideoDecodesMsg
   | NeedBlobMsg
   | FileUploadMsg
   | CloseWindowMsg

@@ -130,7 +130,9 @@ context loss. `captureDesktop` renders synchronously and reads the canvas in
 the same task (the drawing buffer is not preserved).
 
 **Media and blobs.** `registerVideoElement` plus `videoFrame` regions let the
-client composite live video into a slab each frame. Images and models
+client composite live video into a slab each frame, and
+`registerDecodedCanvas` does the same for streams decoded with WebCodecs
+(`client/video-streams.ts`), on a surface or a canvas node. Images and models
 referenced as `abx:sha256:<hash>` resolve through `setBlobResolver`.
 
 ## Adding to the Vocabulary

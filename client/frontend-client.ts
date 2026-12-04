@@ -59,6 +59,7 @@ import type { SlabEffectSpec, SlabMotionConfig } from '../src/ui/gl/slab-motion.
 import type { SceneLibraryConfig } from '../src/ui/gl/scene-presets.js';
 import { widgetFont, titleFont, codeFont, DEFAULT_THEME, TITLE_BAR_HEIGHT } from '../src/objects/widgets/widget-types.js';
 import type { ClientTransport } from './transport.js';
+import { ClientVideoStreams, probeVideoCodecs } from './video-streams.js';
 import { WireEncoder, WireDecoder, isWireFrame } from '../src/network/wire-codec.js';
 import { computeInputDelta } from './mobile-input-delta.js';
 
@@ -621,6 +622,7 @@ export class FrontendClient {
         bundle: CLIENT_BUNDLE_ID,
         userAgent: navigator.userAgent,
         mobile: this.mobileMode || this.isPhone,
+        video: { acks: true, channel: this.transport?.onVideo !== undefined },
       },
     });
   }
@@ -923,6 +925,8 @@ export class FrontendClient {
       for (const url of this.imageBlobUrls.values()) URL.revokeObjectURL(url);
       this.imageBlobUrls.clear();
       this.pendingBlobDraws.clear();
+      // Video starts again from key frames
+      this.videoStreams.closeAll();
       // Clear stale surfaces from any previous connection before replaying state
       this.compositor.clearAllSurfaces();
       // A phone starts on the whole desktop, fitted as the replay arrives.
@@ -967,6 +971,15 @@ export class FrontendClient {
         }
       } catch (err) {
         console.error('[Frontend] Failed to decode backend message:', err);
+      }
+    });
+
+    transport.onVideo?.((data) => {
+      if (!this.authenticated) return;
+      try {
+        this.handleBackendMessage(new WireDecoder().decodeFrame(data) as BackendToFrontendMsg);
+      } catch (err) {
+        console.error('[Frontend] Failed to decode a video frame:', err);
       }
     });
 
@@ -1274,6 +1287,9 @@ export class FrontendClient {
         if (msg.glowColor) this.compositor.setFocusGlowColor(msg.glowColor);
         if (typeof msg.glowRadius === 'number') this.compositor.setFocusGlowRadius(msg.glowRadius);
         this.compositor.setFocusedSurface(msg.surfaceId);
+        // The focus went elsewhere, and the backend took the keys from a
+        // node that had them.
+        if (this.nodeKeyFocus && this.nodeKeyFocus.surfaceId !== msg.surfaceId) this.nodeKeyFocus = undefined;
         this.mobileAutoSwitchToFocusedSurface(msg.surfaceId);
         break;
 
@@ -1478,7 +1494,15 @@ export class FrontendClient {
         break;
 
       case 'viewerVideoChunk':
-        this.handleViewerVideoChunk(msg as ViewerVideoChunkMsg);
+        this.videoStreams.handlePacket(msg as ViewerVideoChunkMsg);
+        break;
+
+      case 'videoStreamClosed':
+        this.videoStreams.close(msg.videoId);
+        break;
+
+      case 'videoProbe':
+        void probeVideoCodecs(msg.codecs).then((codecs) => this.sendToBackend({ type: 'videoDecodes', codecs }));
         break;
     }
   }
@@ -2252,109 +2276,13 @@ export class FrontendClient {
   /** Content blobs already requested with needBlob (cleared as each arrives). */
   private requestedContentBlobs = new Set<string>();
 
-  // ── Live video streams (the web viewer's page picture) ───────────────
-  //
-  // A real codec, decoded by the browser: VP8 packets go into WebCodecs'
-  // VideoDecoder and each decoded frame is drawn into an offscreen canvas
-  // that the compositor blits into the viewer's canvas layer. This replaces
-  // the old patch protocol, whose asynchronous rectangle reassembly is what
-  // flickered.
-
-  private videoDecoders: Map<string, {
-    decoder: VideoDecoder;
-    canvas: OffscreenCanvas;
-    ctx: OffscreenCanvasRenderingContext2D;
-    configured: boolean;
-    /** Last timestamp handed to the decoder; VP8 packets must advance. */
-    lastTimestamp: number;
-    width: number;
-    height: number;
-  }> = new Map();
-
-  private handleViewerVideoChunk(msg: ViewerVideoChunkMsg): void {
-    if (typeof VideoDecoder === 'undefined') return;
-    let stream = this.videoDecoders.get(msg.videoId);
-    // A decoder that hit an error is closed for good (WebCodecs never reopens
-    // one), so configure() on it would throw on every key frame and the
-    // picture would freeze. Start a fresh one instead.
-    const closed = stream?.decoder.state === 'closed';
-    if (!stream || closed || stream.width !== msg.width || stream.height !== msg.height) {
-      if (stream) {
-        try { stream.decoder.close(); } catch { /* already closed */ }
-      }
-      const canvas = new OffscreenCanvas(Math.max(2, msg.width), Math.max(2, msg.height));
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      const entry = {
-        decoder: undefined as unknown as VideoDecoder,
-        canvas, ctx, configured: false, lastTimestamp: -1,
-        width: Math.max(2, msg.width), height: Math.max(2, msg.height),
-      };
-      entry.decoder = new VideoDecoder({
-        output: (frame: VideoFrame) => {
-          try {
-            if (entry.canvas.width !== frame.displayWidth || entry.canvas.height !== frame.displayHeight) {
-              entry.canvas.width = Math.max(2, frame.displayWidth);
-              entry.canvas.height = Math.max(2, frame.displayHeight);
-              entry.width = entry.canvas.width;
-              entry.height = entry.canvas.height;
-            }
-            entry.ctx.drawImage(frame, 0, 0, entry.canvas.width, entry.canvas.height);
-            this.compositor.stampDecodedCanvas(msg.videoId);
-          } finally {
-            frame.close();
-          }
-        },
-        error: () => { /* a bad chunk drops frames; the next key frame recovers */ },
-      });
-      this.videoDecoders.set(msg.videoId, entry);
-      this.compositor.registerDecodedCanvas(msg.videoId, canvas);
-      stream = entry;
-    }
-
-    if (msg.key || !stream.configured) {
-      // A key frame restarts the stream: reset the decoder so no reference
-      // frames from the old geometry or an interrupted chain are reused.
-      try { stream.decoder.reset(); } catch { /* not configured yet */ }
-      try {
-        stream.decoder.configure({
-          codec: msg.codec,
-          codedWidth: stream.width,
-          codedHeight: stream.height,
-          // The stream is shown as it arrives; telling the decoder so stops it
-          // buffering frames ahead of the display and cutting latency.
-          optimizeForLatency: true,
-        });
-        stream.configured = true;
-        // Timestamps are per stream and the encoder restarts its clock when the
-        // codec is recreated, so track the last one seen rather than trusting
-        // the sender's absolute values.
-        stream.lastTimestamp = -1;
-      } catch {
-        return;
-      }
-    }
-    if (!stream.configured) return; // a delta before the first key frame is undecodable
-    for (const chunk of msg.chunks) {
-      try {
-        // A key frame after frames were already shown need not reset the
-        // decoder, but its timestamp still has to move forwards.
-        const timestamp = chunk.timestamp > stream.lastTimestamp
-          ? chunk.timestamp
-          : stream.lastTimestamp + 1;
-        stream.decoder.decode(new EncodedVideoChunk({
-          type: chunk.type === 'key' ? 'key' : 'delta',
-          timestamp,
-          data: chunk.data,
-        }));
-        stream.lastTimestamp = timestamp;
-      } catch {
-        // A rejected chunk leaves the stream waiting for the next key frame.
-        stream.configured = false;
-        break;
-      }
-    }
-  }
+  /** Live video: the web viewer's page picture, and any stream an abject opened. */
+  private readonly videoStreams = new ClientVideoStreams({
+    show: (videoId, canvas) => this.compositor.registerDecodedCanvas(videoId, canvas),
+    drawn: (videoId) => this.compositor.stampDecodedCanvas(videoId),
+    remove: (videoId) => this.compositor.unregisterDecodedCanvas(videoId),
+    acknowledge: (seqs) => this.sendToBackend({ type: 'videoAck', seqs }),
+  });
 
   private handleImageBlob(msg: ImageBlobMsg): void {
     const bytes = msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(msg.bytes as ArrayBufferLike);
@@ -3274,6 +3202,13 @@ export class FrontendClient {
     this.nodeDragPointer = { x, y };
     this.nodeDragging = this.compositor.beginNodeDrag(x, y, time) !== undefined;
     if (this.nodeDragging) this.canvas.style.cursor = 'grabbing';
+    // A press on a window's node focuses the window (the backend does too),
+    // so what is typed or pasted next goes there at once.
+    const surface = node.scope === 'window' && node.surfaceId ? this.compositor.getSurface(node.surfaceId) : undefined;
+    if (surface && !surface.inputPassthrough) {
+      this.focusedSurface = surface.id;
+      this.compositor.setFocusedSurface(surface.id);
+    }
   }
 
   /**
@@ -3401,7 +3336,12 @@ export class FrontendClient {
       }
     }
 
-    // Middle-click pans anywhere.
+    // Middle-click pans anywhere, but over a node that asks for it.
+    const node = e.button === 1 ? this.compositor.nodeAt(vx, vy) : undefined;
+    if (node && this.compositor.nodeTakesMiddleButton(node)) {
+      e.preventDefault(); // no autoscroll
+      return false;
+    }
     if (e.button === 1) {
       this.compositor.beginPanDrag(vx, vy);
       this.panningViewport = true;
@@ -4068,7 +4008,8 @@ export class FrontendClient {
   }
 
   private handlePasteEvent(e: ClipboardEvent): void {
-    if (!this.focusedSurface) return;
+    // A focusable node holding the keys takes pasted text, window or no window.
+    if (!this.focusedSurface && !this.nodeKeyFocus) return;
 
     // Image paste: route each image file to the focused widget via the chunked
     // upload transport (tagged toFocusedWidget) so a widget can accept it.
@@ -4082,7 +4023,7 @@ export class FrontendClient {
         }
       }
     }
-    if (imageFiles.length > 0) {
+    if (imageFiles.length > 0 && this.focusedSurface && !this.nodeKeyFocus) {
       e.preventDefault();
       let n = 0;
       for (const file of imageFiles) {

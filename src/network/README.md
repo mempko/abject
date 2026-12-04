@@ -205,6 +205,13 @@ methods) is also implemented by `SignalingRelayObject`
   reassembled within 30s.
   `send()` carries AbjectMessages (wire-codec encoded); `sendRaw()` /
   `onRawMessage()` carry UI-protocol bytes for `WebRTCUITransport`.
+- **Video.** `sendVideo()` / `onVideoMessage()` carry UI video (type `0x06`,
+  not deflated) on a second DataChannel, `abjects-video`, opened by the first
+  send of a session. Video stays in order with video only, so a lost packet
+  of it holds up nothing else. If the channel does not open in 5s video uses
+  the main one; if it closes later the session ends and the client
+  reconnects. Send it only to a peer known to support it: an older one takes
+  any second channel for its main one.
 - **Ordering.** Sends and receives each run through a promise chain, because
   encryption and decryption are async and the wire codec is stateful.
 - **Liveness.** Pings every `heartbeatInterval` (default 10s); after three
@@ -215,7 +222,7 @@ methods) is also implemented by `SignalingRelayObject`
 ### webrtc-ui-transport.ts
 
 `WebRTCUITransport` adapts a paired browser's `PeerTransport` to the
-`send` / `onMessage` / `onClose` / `close` / `ready` shape BackendUI expects
+`send` / `sendVideo` / `onMessage` / `onClose` / `close` / `ready` shape BackendUI expects
 (`UITransportLike`, duplicated here so worker code need not import
 `server/ui-transport.ts`). Remote UI clients attach only in the desktop
 edition, which has a display layer.

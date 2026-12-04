@@ -63,17 +63,17 @@ test('the fast PNG decode refuses an interlaced frame', () => {
 });
 
 test('RGBA converts to limited-range YUV420p with the chroma of each 2x2 block', () => {
-  // One 2x2 block of pure red: luma is BT.601 limited range — 16 + 66/256 of
-  // the red coefficient, rounded, so 82 — and both chroma planes take the
+  // One 2x2 block of pure red: luma is BT.709 limited range — 16 + 47/256 of
+  // the red coefficient, rounded, so 63 — and both chroma planes take the
   // block average with their 128 offset.
   const source = frame(2, 2, () => [255, 0, 0, 255]);
   const planar = rgbaToPlanarYuv420p(source.data, 2, 2);
   assert.equal(planar.data.length, 4 + 1 + 1, 'a 2x2 frame is 4 luma and 2 chroma samples');
-  const redLuma = 16 + Math.round((66 * 255) / 256);
-  assert.equal(redLuma, 82, 'the BT.601 limited-range red luma is 82');
-  for (let i = 0; i < 4; i++) assert.equal(planar.data[i], redLuma, `luma ${i} is not BT.601 red`);
-  assert.equal(planar.data[4], 128 + Math.round((-38 * 255) / 256), 'Cr does not carry the block average');
-  assert.equal(planar.data[5], 128 + Math.round((112 * 255) / 256), 'Cb does not carry the block average');
+  const redLuma = 16 + Math.round((47 * 255) / 256);
+  assert.equal(redLuma, 63, 'the BT.709 limited-range red luma is 63');
+  for (let i = 0; i < 4; i++) assert.equal(planar.data[i], redLuma, `luma ${i} is not BT.709 red`);
+  assert.equal(planar.data[4], 128 + Math.round((-26 * 255) / 256), 'Cb does not carry the block average');
+  assert.equal(planar.data[5], 128 + Math.round((112 * 255) / 256), 'Cr does not carry the block average');
   assert.deepEqual(planar.layout, [{ offset: 0, stride: 2 }, { offset: 4, stride: 1 }, { offset: 5, stride: 1 }]);
 });
 

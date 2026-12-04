@@ -14,6 +14,7 @@ const FORBIDDEN = [
   /^server\/backend-ui\.ts$/,
   /^server\/ui-layer\.ts$/,
   /^server\/ui-transport\.ts$/,
+  /^server\/video-streams\.ts$/,
   /^workers\/ui-constructors\.ts$/,
   /^workers\/ui-worker-node\.ts$/,
   /^src\/ui\/compositor\.ts$/,

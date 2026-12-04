@@ -63,6 +63,7 @@ export class WebRTCClientTransport implements ClientTransport {
   private iceServers?: RTCIceServer[];
 
   private msgHandler?: (data: string | Uint8Array) => void;
+  private videoHandler?: (data: Uint8Array) => void;
   private openHandler?: () => void;
   private closeHandler?: () => void;
   private firstOpenResolve?: () => void;
@@ -114,6 +115,10 @@ export class WebRTCClientTransport implements ClientTransport {
 
   onMessage(handler: (data: string | Uint8Array) => void): void {
     this.msgHandler = handler;
+  }
+
+  onVideo(handler: (data: Uint8Array) => void): void {
+    this.videoHandler = handler;
   }
 
   onOpen(handler: () => void): void {
@@ -270,6 +275,9 @@ export class WebRTCClientTransport implements ClientTransport {
       if (this.peer !== peer) return;
       if (this.awaitingAccept === peer) this.acceptAnswered(peer);
       this.msgHandler?.(data);
+    });
+    peer.onVideoMessage((data) => {
+      if (this.peer === peer) this.videoHandler?.(data);
     });
 
     peer.on({

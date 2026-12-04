@@ -44,6 +44,7 @@ import { Log } from '../src/core/timed-log.js';
 import { createHash } from 'node:crypto';
 import { GLTF_MAX_BYTES, isGlb } from '../src/ui/gl/gltf.js';
 import { PRIVATE_TITLE } from '../src/core/privacy.js';
+import { VideoStreams, type VideoChunk, type VideoStreamMsg } from './video-streams.js';
 
 const log = new Log('BackendUI');
 const UI_INTERFACE = 'abjects:ui';
@@ -260,6 +261,8 @@ interface ClientConnection {
   lastCoalesceLog: number;
   /** Image blob hashes already delivered to this client. */
   sentBlobs: Set<string>;
+  /** Video goes to this client on a channel of its own (its hello said it can, and so can the transport). */
+  videoChannel: boolean;
 }
 
 /**
@@ -401,6 +404,16 @@ export class BackendUI extends Abject {
   private lastInputClientId?: string;
   /** The client the user last acted on (press, key, wheel, shortcut): where Exposé opens by default. */
   private lastActionClientId?: string;
+  /** Client whose user last pressed a button or key: links open there. */
+  private lastPressClientId?: string;
+  /** Live video streams, and what each screen is sent of them. */
+  private readonly videoStreams = new VideoStreams({
+    screens: () => [...this.clients.values()]
+      .filter((c) => c.ready && c.transport.ready)
+      .map((c) => ({ id: c.id, kind: c.kind, mobile: c.mobile === true })),
+    deliver: (screenId, msg) => this.deliverVideo(screenId, msg),
+    notify: (ownerId, name, payload) => this.send(event(this.id, ownerId, name, payload)),
+  });
   private lastMonitorMoveTime = 0;
   private activeWorkspaceId?: string;
   /** Font metrics from frontend: font -> char -> pixel width */
@@ -580,7 +593,7 @@ export class BackendUI extends Abject {
               },
               {
                 name: 'scene',
-                description: 'Apply retained 3D scene ops. Default scope: your window\'s subtree (every window is a slab in the 3D scene; nodes travel with it, positions are px from the window center). With world: true, nodes attach to the GLOBAL scene graph instead — positions are workspace px, no window needed (desktop pets, ambient décor); params.layer: "back" (default, behind windows), "front" (above windows) or "stack" (a root node joining the window stacking order at params.zIndex). Ops: { op: "add"|"update"|"remove"|"animate", id, parentId?, kind: "mesh"|"light"|"group"|"environment"|"canvas"|"particles"|"model"|"text"|"label"|"line"|"sky", transform: { position?: [x,y,z], rotation?: [rx,ry,rz], scale?: n|[x,y,z] }, params }. Mesh params: { primitive: "plane"|"box"|"sphere"|"cylinder"|"cone"|"torus"|"icosphere", color, emissive?, opacity?, layer?, metalness?(0..1), roughness?(0..1), texture?(url|dataURI|"surface:<id>"), billboard?, drawMode?("triangles"|"lines"|"points"), pointSize?, occlude?(default true: clipped to the window & below the title bar; false = draw on top / pop out), instances?:[{position,scale?,rotation?,color?},...](one geometry drawn many times in a single call — particles/fields) } for a built-in shape, OR { geometry: { positions, indices?, normals?, colors?(per-vertex rgb 0..1), uvs? }, color, ... } for an arbitrary polygonal mesh (re-send geometry in an "update" op to deform it every frame). MATERIALS (mesh params): material?:"<preset name>" (a named material from the SceneLibrary, e.g. gold, chrome, glass, neon, hologram, toon; the node\'s own params override it, and color may then be omitted), shading?:"standard"|"unlit"|"toon"|"matcap"|"rim", blend?:"normal"|"additive" (adds light over what is behind), normalMap?, roughnessMap?, metalnessMap?, aoMap?, emissiveMap?, matcap? (url|dataURI|"surface:<id>"), normalScale?, uvRepeat?:[u,v], uvOffset?:[u,v], clearcoat?, clearcoatRoughness?, sheen?, sheenColor?, transmission?(0..1, see-through glass with reflections), ior?, envIntensity?(reflection strength), toonSteps?, outline?:true|{ color?, width? px }, rimColor?, rimPower?, castShadow?, receiveShadow?. Colors are sRGB; lighting happens in linear light and is tone mapped. Light params: { lightType: "point"|"directional"|"spot"|"hemisphere", color?, intensity?, direction?(the way the light travels), range?, angle?, penumbra?, groundColor?(hemisphere: the color from below; color is the sky), castShadow?(directional or spot: casters shadow each other), shadow?:{ size?:512|1024|2048|4096, softness?(px), bias? } } (intensity is a LINEAR MULTIPLIER on the light color — 1 = full strength, keys 0.8-1.6, fills 0.3-0.6 — NOT watts/lumens; over 10 is rejected because it renders every lit mesh pure white. Use range for reach, not intensity). Environment params: { look?:"<preset name>" (a named look from the SceneLibrary, e.g. studio, sunset, night; own params override it), ambient?, sky?:{ top?, horizon?, bottom?, sun?:{ direction (toward the sun, y-down), color?, intensity?, size?(degrees) } } (lights and reflects every mesh; without it a soft sky derived from ambient does), envMap?(equirect image), envIntensity?, toneMapping?:"neutral"(default)|"aces"|"agx"|"none", exposure?, grading?:{ contrast?, saturation?, temperature?, tint? }, fog?:{ color?, near, far } or { color?, mode:"exp"|"exp2", density } (plus height?, heightFalloff? for ground-hugging fog), bloom?:true|{ threshold?, intensity? } (glow on bright/emissive meshes); post effects, each on just by being set: ao?:true|{ radius?, intensity? } (contact shadows), dof?:{ focus?(px behind the content plane), range?, aperture?(px blur) }, outline?:true|{ color?, width? } (ink edges), lightShafts?:true|{ intensity?, decay? }, chromaticAberration?(px), fxaa?:true, grading.vignette?, grading.grain?; bloom also takes radius? and quality?:"low"|"medium"|"high". Example: { op:"add", id:"env", kind:"environment", params:{ look:"studio", ao:true, dof:{ focus:0, range:160, aperture:8 }, bloom:{ threshold:0.6, quality:"high" } } } }. CONTENT KINDS: primitive also takes "capsule"|"roundedBox"|"grid"|"tube"|"lathe"|"extrude", with options in params.shape: capsule { radius?, length? }, roundedBox { radius?(0..0.5) }, grid { segments?:[x,y] }, tube { path:[[x,y,z],...] (unit space), radius? }, lathe { points:[[radius,y],...] }, extrude { outline:[[x,y],...], holes?:[[[x,y],...]], depth?, bevel? } (unit-sized like the other primitives; scale sets px), e.g. params:{ primitive:"extrude", color:"$accent", shape:{ outline:[[-0.5,-0.5],[0.5,-0.5],[0,0.5]], depth:0.3, bevel:0.04 } }. kind:"model" (glTF 2.0 / GLB): { src (a URL, or a data-URI "data:model/gltf-binary;base64,..." up to 16 MB, stored once and sent to each screen once), animation?(clip name or index, plays on add), loop?(true), speed?(1), playing?(true), fit?(px: scaled so its largest side is this size, centred; otherwise 1 model unit = 1 px at scale 1), material?, color?(tint), opacity?, shading? (override the model\'s own materials) }, e.g. { op:"add", id:"ship", kind:"model", params:{ src:"https://example.com/ship.glb", fit:200, animation:0 } }. kind:"text" (extruded 3D text, lit like a mesh): { text, font?(CSS family; default the theme display font), size?(48 px), depth?(8 px), bevel?(0), align?:"left"|"center"|"right", color? or material? }, e.g. params:{ text:"LEVEL 2", size:72, depth:14, material:"gold" }. kind:"label" (crisp 2D text facing the camera): { text, font?, size?(14 px), color?($textPrimary), background?, padding?(6), radius?, maxWidth?(wraps), screenSpace?(true: the same size at any depth), anchor?:[ax,ay] }, e.g. params:{ text:"Score 120", background:"$windowBg", radius:4 }. kind:"line" (thick lines, width in screen px): { points:[[x,y,z],...], width?(2), color?, colors?(one per point), widths?(multipliers), closed?, dashed?:{ dash, gap }, join?:"miter"|"round", cap?:"butt"|"round", blend?, ribbon?(true: a camera-facing strip of world width) }, e.g. params:{ points:[[0,0,0],[80,-40,20],[160,0,0]], width:4, color:"$accent", join:"round" }. trail?:true|{ width?, color?, lifetime?(ms), length? } on any node leaves a fading ribbon behind it as it moves. kind:"sky" (a dome behind everything else in its subtree): { top?, horizon?, bottom?, sun?:{ direction (toward the sun, y-down), color?, size?(degrees) }, stars?:true|density, texture?(equirect image) } (an environment sky only lights; add a sky node to see one). Model, text, label and line nodes take input like meshes (interactive: true).  Canvas params (kind:\'canvas\' — a 2D drawing layer living in the scene; the window\'s own content is the BACKMOST 2D layer of the subtree): { width, height (px size of the layer\'s rectangle; transform.scale multiplies), commands? (standard 2D draw commands painted onto the layer — an update supplying commands REPLACES the whole batch and repaints; the layer starts transparent, so unpainted areas show the scene behind it), opacity?, radius?, interactive? }. Canvas layers slice meshes by depth: meshes behind the layer\'s z draw under it, meshes in front draw over it — 2D and 3D stack in any order (put HUD/text on a canvas layer in front of the meshes). ANIMATE (client-side): { op:"animate", id, params:{ preset?:"spin"|"orbit"|"bob"|"pulse"|"shake"|"flash"|"float"|"wobble"|"breathe"|"hover" (with amplitude?, duration?), channel?:"position"|"rotation"|"scale"|"color"|"emissive"|"opacity", to?, from?, duration?, easing?("linear"|"standard"|"easeInOut"|"backOut"|"bounce"|"elastic"|... or [x1,y1,x2,y2]), loop?, yoyo?, delay?, path?, keyframes?:[{ t (ms from the start), value, easing? }] (a key easing shapes the segment that starts at that key), spring?:true|{ stiffness?(170), damping?(26), mass?(1) } (with to: moves there with spring physics; sending a new to retargets it smoothly, keeping its speed), stop?:true } }, e.g. { op:"animate", id:"gem", params:{ channel:"position", keyframes:[{ t:0, value:[0,0,0] }, { t:400, value:[0,-40,20], easing:"backOut" }, { t:900, value:[0,0,0] }], loop:true } }. CONSTRAINTS (params on any node, evaluated every frame in the browser): lookAt?:[x,y,z]|{ node:"<id>" } turns the node so its local +z faces the point (parent space) or the node; follow?:{ node:"<id>", offset?:[x,y,z], stiffness?(0..1, default 0.15) } eases it after another node of the same scene; null clears either. e.g. params:{ lookAt:{ node:"player" } }. PARTICLES (kind:"particles", simulated on the GPU, up to 20000 live): { rate?(per second), burst?(count on add, again whenever burstKey changes), burstKey?, lifetime?(ms, 1500), maxParticles?(300), speed?:[min,max] px/s, size?:[min,max] px, sizeEnd?(px or [min,max]), direction?:[x,y,z], spread?(cone, radians), emitterSize?:[x,y,z], gravity?(px/s², +y down), drag?(0..1 of speed lost per second), turbulence?(px/s swirl), spin?(radians/s or [min,max]), shape?:"glow"|"square", texture?(sprite: url|dataURI|"surface:<id>", tinted by color), color?, colorEnd?, opacity?, opacityEnd?, blend?:"additive"|"normal" (default: light colors glow additively, darker ones cover) }, e.g. { op:"add", id:"sparks", kind:"particles", params:{ rate:200, speed:[120,220], spread:0.4, gravity:300, color:"#ffd166", colorEnd:"$accent" } }. CAMERA (kind:"camera", window scope, one per window): the window 3D subtree renders through it instead of the default camera, still glued to the window and clipped by it (pop-out nodes with clip:"none" keep the window\'s own view). transform.position is the eye (default: where the default camera sits), target?:[x,y,z] (default the origin), fov?(degrees, default 30), orbit?:true|{ button?:"left"|"middle"|"right", minDistance?, maxDistance?, minPitch?, maxPitch?(radians), damping? } (dragging inside the window turns the view around target), zoom?:true (the wheel dollies), viewport?:{ x, y, width, height } (window px where drags orbit; default the content area). You receive nodeInput { type:"cameraChange", nodeId, position, target, phase } (throttled) and the view is kept for reconnects. e.g. { op:"add", id:"cam", kind:"camera", transform:{ position:[0,-200,700] }, params:{ target:[0,0,0], orbit:true, zoom:true } }. Colors accept "#hex" or theme tokens like "$accent". INTERACTION (any mesh or canvas node): interactive:true makes it an input target (nodeInput events, including wheel); draggable:true|{ plane?:"xy"|"xz"|"yz", axis?:"x"|"y"|"z", bounds?:{min,max}, snap?, inertia? } lets the user drag it in the browser (set it on a group to drag the whole group; you get dragStart/dragMove/dragEnd with position); focusable:true takes the keyboard exclusively when pressed; raiseOnClick:true brings a stacked world object forward when pressed; cursor:"pointer"|"grab"|... sets the hover cursor; clip:"content"|"window"|"none" (window scope: clipped below the title bar, to the whole window, or popping out past it). Nodes are RETAINED until removed (world nodes also tear down when their owner dies). Example: await this.call(uiId, "scene", { world: true, ops: [{ op: "add", id: "pet", kind: "mesh", transform: { position: [400, 600, 30], scale: 40 }, params: { primitive: "sphere", color: "$accent" } }] })',
+                description: 'Apply retained 3D scene ops. Default scope: your window\'s subtree (every window is a slab in the 3D scene; nodes travel with it, positions are px from the window center). With world: true, nodes attach to the GLOBAL scene graph instead — positions are workspace px, no window needed (desktop pets, ambient décor); params.layer: "back" (default, behind windows), "front" (above windows) or "stack" (a root node joining the window stacking order at params.zIndex). Ops: { op: "add"|"update"|"remove"|"animate", id, parentId?, kind: "mesh"|"light"|"group"|"environment"|"canvas"|"particles"|"model"|"text"|"label"|"line"|"sky", transform: { position?: [x,y,z], rotation?: [rx,ry,rz], scale?: n|[x,y,z] }, params }. Mesh params: { primitive: "plane"|"box"|"sphere"|"cylinder"|"cone"|"torus"|"icosphere", color, emissive?, opacity?, layer?, metalness?(0..1), roughness?(0..1), texture?(url|dataURI|"surface:<id>"), billboard?, drawMode?("triangles"|"lines"|"points"), pointSize?, occlude?(default true: clipped to the window & below the title bar; false = draw on top / pop out), instances?:[{position,scale?,rotation?,color?},...](one geometry drawn many times in a single call — particles/fields) } for a built-in shape, OR { geometry: { positions, indices?, normals?, colors?(per-vertex rgb 0..1), uvs? }, color, ... } for an arbitrary polygonal mesh (re-send geometry in an "update" op to deform it every frame). MATERIALS (mesh params): material?:"<preset name>" (a named material from the SceneLibrary, e.g. gold, chrome, glass, neon, hologram, toon; the node\'s own params override it, and color may then be omitted), shading?:"standard"|"unlit"|"toon"|"matcap"|"rim", blend?:"normal"|"additive" (adds light over what is behind), normalMap?, roughnessMap?, metalnessMap?, aoMap?, emissiveMap?, matcap? (url|dataURI|"surface:<id>"), normalScale?, uvRepeat?:[u,v], uvOffset?:[u,v], clearcoat?, clearcoatRoughness?, sheen?, sheenColor?, transmission?(0..1, see-through glass with reflections), ior?, envIntensity?(reflection strength), toonSteps?, outline?:true|{ color?, width? px }, rimColor?, rimPower?, castShadow?, receiveShadow?. Colors are sRGB; lighting happens in linear light and is tone mapped. Light params: { lightType: "point"|"directional"|"spot"|"hemisphere", color?, intensity?, direction?(the way the light travels), range?, angle?, penumbra?, groundColor?(hemisphere: the color from below; color is the sky), castShadow?(directional or spot: casters shadow each other), shadow?:{ size?:512|1024|2048|4096, softness?(px), bias? } } (intensity is a LINEAR MULTIPLIER on the light color — 1 = full strength, keys 0.8-1.6, fills 0.3-0.6 — NOT watts/lumens; over 10 is rejected because it renders every lit mesh pure white. Use range for reach, not intensity). Environment params: { look?:"<preset name>" (a named look from the SceneLibrary, e.g. studio, sunset, night; own params override it), ambient?, sky?:{ top?, horizon?, bottom?, sun?:{ direction (toward the sun, y-down), color?, intensity?, size?(degrees) } } (lights and reflects every mesh; without it a soft sky derived from ambient does), envMap?(equirect image), envIntensity?, toneMapping?:"neutral"(default)|"aces"|"agx"|"none", exposure?, grading?:{ contrast?, saturation?, temperature?, tint? }, fog?:{ color?, near, far } or { color?, mode:"exp"|"exp2", density } (plus height?, heightFalloff? for ground-hugging fog), bloom?:true|{ threshold?, intensity? } (glow on bright/emissive meshes); post effects, each on just by being set: ao?:true|{ radius?, intensity? } (contact shadows), dof?:{ focus?(px behind the content plane), range?, aperture?(px blur) }, outline?:true|{ color?, width? } (ink edges), lightShafts?:true|{ intensity?, decay? }, chromaticAberration?(px), fxaa?:true, grading.vignette?, grading.grain?; bloom also takes radius? and quality?:"low"|"medium"|"high". Example: { op:"add", id:"env", kind:"environment", params:{ look:"studio", ao:true, dof:{ focus:0, range:160, aperture:8 }, bloom:{ threshold:0.6, quality:"high" } } } }. CONTENT KINDS: primitive also takes "capsule"|"roundedBox"|"grid"|"tube"|"lathe"|"extrude", with options in params.shape: capsule { radius?, length? }, roundedBox { radius?(0..0.5) }, grid { segments?:[x,y] }, tube { path:[[x,y,z],...] (unit space), radius? }, lathe { points:[[radius,y],...] }, extrude { outline:[[x,y],...], holes?:[[[x,y],...]], depth?, bevel? } (unit-sized like the other primitives; scale sets px), e.g. params:{ primitive:"extrude", color:"$accent", shape:{ outline:[[-0.5,-0.5],[0.5,-0.5],[0,0.5]], depth:0.3, bevel:0.04 } }. kind:"model" (glTF 2.0 / GLB): { src (a URL, or a data-URI "data:model/gltf-binary;base64,..." up to 16 MB, stored once and sent to each screen once), animation?(clip name or index, plays on add), loop?(true), speed?(1), playing?(true), fit?(px: scaled so its largest side is this size, centred; otherwise 1 model unit = 1 px at scale 1), material?, color?(tint), opacity?, shading? (override the model\'s own materials) }, e.g. { op:"add", id:"ship", kind:"model", params:{ src:"https://example.com/ship.glb", fit:200, animation:0 } }. kind:"text" (extruded 3D text, lit like a mesh): { text, font?(CSS family; default the theme display font), size?(48 px), depth?(8 px), bevel?(0), align?:"left"|"center"|"right", color? or material? }, e.g. params:{ text:"LEVEL 2", size:72, depth:14, material:"gold" }. kind:"label" (crisp 2D text facing the camera): { text, font?, size?(14 px), color?($textPrimary), background?, padding?(6), radius?, maxWidth?(wraps), screenSpace?(true: the same size at any depth), anchor?:[ax,ay] }, e.g. params:{ text:"Score 120", background:"$windowBg", radius:4 }. kind:"line" (thick lines, width in screen px): { points:[[x,y,z],...], width?(2), color?, colors?(one per point), widths?(multipliers), closed?, dashed?:{ dash, gap }, join?:"miter"|"round", cap?:"butt"|"round", blend?, ribbon?(true: a camera-facing strip of world width) }, e.g. params:{ points:[[0,0,0],[80,-40,20],[160,0,0]], width:4, color:"$accent", join:"round" }. trail?:true|{ width?, color?, lifetime?(ms), length? } on any node leaves a fading ribbon behind it as it moves. kind:"sky" (a dome behind everything else in its subtree): { top?, horizon?, bottom?, sun?:{ direction (toward the sun, y-down), color?, size?(degrees) }, stars?:true|density, texture?(equirect image) } (an environment sky only lights; add a sky node to see one). Model, text, label and line nodes take input like meshes (interactive: true).  Canvas params (kind:\'canvas\' — a 2D drawing layer living in the scene; the window\'s own content is the BACKMOST 2D layer of the subtree): { width, height (px size of the layer\'s rectangle; transform.scale multiplies), commands? (standard 2D draw commands painted onto the layer — an update supplying commands REPLACES the whole batch and repaints; the layer starts transparent, so unpainted areas show the scene behind it), opacity?, radius?, interactive? }. Canvas layers slice meshes by depth: meshes behind the layer\'s z draw under it, meshes in front draw over it — 2D and 3D stack in any order (put HUD/text on a canvas layer in front of the meshes). ANIMATE (client-side): { op:"animate", id, params:{ preset?:"spin"|"orbit"|"bob"|"pulse"|"shake"|"flash"|"float"|"wobble"|"breathe"|"hover" (with amplitude?, duration?), channel?:"position"|"rotation"|"scale"|"color"|"emissive"|"opacity", to?, from?, duration?, easing?("linear"|"standard"|"easeInOut"|"backOut"|"bounce"|"elastic"|... or [x1,y1,x2,y2]), loop?, yoyo?, delay?, path?, keyframes?:[{ t (ms from the start), value, easing? }] (a key easing shapes the segment that starts at that key), spring?:true|{ stiffness?(170), damping?(26), mass?(1) } (with to: moves there with spring physics; sending a new to retargets it smoothly, keeping its speed), stop?:true } }, e.g. { op:"animate", id:"gem", params:{ channel:"position", keyframes:[{ t:0, value:[0,0,0] }, { t:400, value:[0,-40,20], easing:"backOut" }, { t:900, value:[0,0,0] }], loop:true } }. CONSTRAINTS (params on any node, evaluated every frame in the browser): lookAt?:[x,y,z]|{ node:"<id>" } turns the node so its local +z faces the point (parent space) or the node; follow?:{ node:"<id>", offset?:[x,y,z], stiffness?(0..1, default 0.15) } eases it after another node of the same scene; null clears either. e.g. params:{ lookAt:{ node:"player" } }. PARTICLES (kind:"particles", simulated on the GPU, up to 20000 live): { rate?(per second), burst?(count on add, again whenever burstKey changes), burstKey?, lifetime?(ms, 1500), maxParticles?(300), speed?:[min,max] px/s, size?:[min,max] px, sizeEnd?(px or [min,max]), direction?:[x,y,z], spread?(cone, radians), emitterSize?:[x,y,z], gravity?(px/s², +y down), drag?(0..1 of speed lost per second), turbulence?(px/s swirl), spin?(radians/s or [min,max]), shape?:"glow"|"square", texture?(sprite: url|dataURI|"surface:<id>", tinted by color), color?, colorEnd?, opacity?, opacityEnd?, blend?:"additive"|"normal" (default: light colors glow additively, darker ones cover) }, e.g. { op:"add", id:"sparks", kind:"particles", params:{ rate:200, speed:[120,220], spread:0.4, gravity:300, color:"#ffd166", colorEnd:"$accent" } }. CAMERA (kind:"camera", window scope, one per window): the window 3D subtree renders through it instead of the default camera, still glued to the window and clipped by it (pop-out nodes with clip:"none" keep the window\'s own view). transform.position is the eye (default: where the default camera sits), target?:[x,y,z] (default the origin), fov?(degrees, default 30), orbit?:true|{ button?:"left"|"middle"|"right", minDistance?, maxDistance?, minPitch?, maxPitch?(radians), damping? } (dragging inside the window turns the view around target), zoom?:true (the wheel dollies), viewport?:{ x, y, width, height } (window px where drags orbit; default the content area). You receive nodeInput { type:"cameraChange", nodeId, position, target, phase } (throttled) and the view is kept for reconnects. e.g. { op:"add", id:"cam", kind:"camera", transform:{ position:[0,-200,700] }, params:{ target:[0,0,0], orbit:true, zoom:true } }. Colors accept "#hex" or theme tokens like "$accent". INTERACTION (any mesh or canvas node): interactive:true makes it an input target (nodeInput events, including wheel); draggable:true|{ plane?:"xy"|"xz"|"yz", axis?:"x"|"y"|"z", bounds?:{min,max}, snap?, inertia? } lets the user drag it in the browser (set it on a group to drag the whole group; you get dragStart/dragMove/dragEnd with position); focusable:true takes the keyboard exclusively when pressed (pasted text too, as nodeInput { type:"paste", pasteText }), until something else gets the focus; middleButton:true gets the middle button, which otherwise pans the desktop; raiseOnClick:true brings a stacked world object forward when pressed; cursor:"pointer"|"grab"|... sets the hover cursor; clip:"content"|"window"|"none" (window scope: clipped below the title bar, to the whole window, or popping out past it). Nodes are RETAINED until removed (world nodes also tear down when their owner dies). Example: await this.call(uiId, "scene", { world: true, ops: [{ op: "add", id: "pet", kind: "mesh", transform: { position: [400, 600, 30], scale: 40 }, params: { primitive: "sphere", color: "$accent" } }] })',
                 parameters: [
                   {
                     name: 'surfaceId',
@@ -997,6 +1010,47 @@ export class BackendUI extends Abject {
                 returns: { kind: 'array', elementType: { kind: 'primitive', primitive: 'string' } },
               },
               {
+                name: 'openVideoStream',
+                description: 'Open a live video stream: you encode, and every screen decodes it with WebCodecs. Show it with a draw command { type: "videoFrame", surfaceId, nodeId?, params: { videoId: streamId, x, y, width, height } }. Only you can send to your stream or close it, and it closes when you go. Returns the screens now; videoScreensChanged tells you when they change.',
+                parameters: [
+                  { name: 'codecs', type: { kind: 'array', elementType: { kind: 'primitive', primitive: 'string' } }, description: 'WebCodecs codec strings you may send (default ["vp8"], which every screen decodes). Screens are asked about the others, and listed with the ones they decode', optional: true },
+                ],
+                returns: { kind: 'object', properties: {
+                  streamId: { kind: 'primitive', primitive: 'string' },
+                  screens: { kind: 'array', elementType: { kind: 'reference', reference: 'VideoScreen' } },
+                } },
+              },
+              {
+                name: 'sendVideo',
+                description: 'Send one packet of your stream. A screen gets delta chunks only while it has every packet since a key frame. One that falls behind gets nothing until it catches up, and then you get videoKeyFrameNeeded. By default every screen that decodes the codec gets the packet; "screens" limits it, so you can send a smaller picture or another codec to some of them (begin each change of a screen\'s encoding with a key frame). Returns { screens }, how many it went to: with 0 you can stop encoding until videoKeyFrameNeeded.',
+                parameters: [
+                  { name: 'streamId', type: { kind: 'primitive', primitive: 'string' }, description: 'From openVideoStream' },
+                  { name: 'codec', type: { kind: 'primitive', primitive: 'string' }, description: 'WebCodecs codec string. VP8 must hold BT.709 limited-range colours' },
+                  { name: 'width', type: { kind: 'primitive', primitive: 'number' }, description: 'Encoded width in px' },
+                  { name: 'height', type: { kind: 'primitive', primitive: 'number' }, description: 'Encoded height in px' },
+                  { name: 'chunks', type: { kind: 'array', elementType: { kind: 'reference', reference: '{ type: "key" | "delta", timestamp: number (microseconds), data: string (base64) | Uint8Array }' } }, description: 'Encoded chunks, in order. A key frame must be the first' },
+                  { name: 'screens', type: { kind: 'array', elementType: { kind: 'primitive', primitive: 'string' } }, description: 'Only these screens (screenId)', optional: true },
+                ],
+                returns: { kind: 'object', properties: { screens: { kind: 'primitive', primitive: 'number' } } },
+              },
+              {
+                name: 'closeVideoStream',
+                description: 'Close your video stream. Every screen frees its decoder and its last picture.',
+                parameters: [
+                  { name: 'streamId', type: { kind: 'primitive', primitive: 'string' }, description: 'From openVideoStream' },
+                ],
+                returns: { kind: 'primitive', primitive: 'boolean' },
+              },
+              {
+                name: 'openUrl',
+                description: 'Open a URL in the browser of one screen: clientId, or by default the one last clicked or typed on (every screen when there is none). Returns whether a screen was told.',
+                parameters: [
+                  { name: 'url', type: { kind: 'primitive', primitive: 'string' }, description: 'URL to open in a new tab' },
+                  { name: 'clientId', type: { kind: 'primitive', primitive: 'string' }, description: 'The screen to open it on (see listFrontendClients)', optional: true },
+                ],
+                returns: { kind: 'primitive', primitive: 'boolean' },
+              },
+              {
                 name: 'listFrontendClients',
                 description: 'List all currently connected frontend UI clients (both WebSocket and WebRTC).',
                 parameters: [],
@@ -1048,6 +1102,28 @@ export class BackendUI extends Abject {
                   properties: {
                     surfaceId: { kind: 'primitive', primitive: 'string' },
                     focused: { kind: 'primitive', primitive: 'boolean' },
+                  },
+                },
+              },
+              {
+                name: 'videoKeyFrameNeeded',
+                description: 'To a video stream\'s owner: send a key frame next. A screen joined, caught up, or missed something. At most once a second per stream',
+                payload: {
+                  kind: 'object',
+                  properties: {
+                    streamId: { kind: 'primitive', primitive: 'string' },
+                    screens: { kind: 'array', elementType: { kind: 'primitive', primitive: 'string' } },
+                  },
+                },
+              },
+              {
+                name: 'videoScreensChanged',
+                description: 'To a video stream\'s owner: the connected screens, after one came, went, fell behind, caught up, or said what it decodes. Each is { screenId, kind: "websocket" | "webrtc", mobile, codecs (those of the stream\'s it decodes), behind }',
+                payload: {
+                  kind: 'object',
+                  properties: {
+                    streamId: { kind: 'primitive', primitive: 'string' },
+                    screens: { kind: 'array', elementType: { kind: 'reference', reference: 'VideoScreen' } },
                   },
                 },
               },
@@ -1413,17 +1489,51 @@ export class BackendUI extends Abject {
       return true;
     });
 
-    // ── Live video chunks (WebBrowserViewer → frontend decoder) ──────────
+    // ── Live video streams (any abject → every screen's decoder) ─────────
     //
-    // The viewer's page picture is a real VP8 stream: the capture side
-    // encodes it, and the browser decodes it with WebCodecs. Only the bytes
-    // cross here; the client owns decoding and painting.
+    // The sender encodes, and each screen decodes with WebCodecs; only the
+    // packets cross here. A 'videoFrame' draw command shows the stream. See
+    // video-streams.ts for who may send and what a slow screen is sent.
+    this.on('openVideoStream', async (msg: AbjectMessage) => {
+      const { codecs } = (msg.payload ?? {}) as { codecs?: string[] };
+      contractRequire(codecs === undefined || Array.isArray(codecs), 'openVideoStream: codecs must be a list');
+      return this.videoStreams.open(msg.routing.from, codecs);
+    });
+
+    this.on('sendVideo', async (msg: AbjectMessage) => {
+      const { streamId, codec, width, height, chunks, screens } = msg.payload as {
+        streamId: string; codec: string; width: number; height: number;
+        chunks: Array<{ type: 'key' | 'delta'; timestamp: number; data: string | Uint8Array }>;
+        screens?: string[];
+      };
+      contractRequire(Array.isArray(chunks), 'sendVideo: chunks must be a list');
+      const sent = this.videoStreams.send(msg.routing.from, streamId, {
+        codec, width, height,
+        chunks: chunks.map((c): VideoChunk => ({
+          type: c.type,
+          timestamp: c.timestamp,
+          data: typeof c.data === 'string' ? Uint8Array.from(Buffer.from(c.data, 'base64')) : c.data,
+        })),
+      }, screens);
+      return { screens: sent };
+    });
+
+    this.on('closeVideoStream', async (msg: AbjectMessage) => {
+      const { streamId } = msg.payload as { streamId: string };
+      this.videoStreams.close(msg.routing.from, streamId);
+      return true;
+    });
+
+    // The older way to send video, kept for packages that use it: a name
+    // anyone may send to, never closed, and nothing skipped for a slow
+    // screen. It cannot reach a stream opened with openVideoStream.
     this.on('viewerVideoChunk', async (msg: AbjectMessage) => {
       const { videoId, codec, width, height, key, chunks } = msg.payload as {
         videoId: string; codec: string; width: number; height: number;
         key: boolean; chunks: Array<{ type: 'key' | 'delta'; timestamp: number; data: string }>;
       };
       contractRequire(typeof videoId === 'string' && videoId.length > 0, 'viewerVideoChunk requires videoId');
+      contractRequire(!this.videoStreams.has(videoId), 'viewerVideoChunk cannot send to a stream opened with openVideoStream; use sendVideo');
       contractRequire(Array.isArray(chunks) && chunks.length > 0, 'viewerVideoChunk requires chunks');
       // Nothing to decode for and nothing to paint: skip the work entirely
       // rather than queueing messages at a client that cannot receive them.
@@ -1557,8 +1667,10 @@ export class BackendUI extends Abject {
     });
 
     this.on('openUrl', async (msg: AbjectMessage) => {
-      const { url } = msg.payload as { url: string };
-      this.sendToFrontend({ type: 'openUrl', url });
+      const { url, clientId } = msg.payload as { url: string; clientId?: string };
+      const targets = this.clientsToTell(clientId, this.lastPressClientId ?? this.lastActionClientId);
+      for (const id of targets) this.sendToClient({ type: 'openUrl', url }, id);
+      return targets.length > 0;
     });
 
     this.on('registerWindowManager', async (msg: AbjectMessage) => {
@@ -1605,6 +1717,7 @@ export class BackendUI extends Abject {
       this.destroySurfacesForObject(objectId);
       this.destroyWorldSceneForObject(objectId);
       this.destroyDecorationsForObject(objectId);
+      this.videoStreams.closeAllOf(objectId);
     });
 
     // The login changed (AuthGate holds it and has already cleared the
@@ -1797,20 +1910,20 @@ export class BackendUI extends Abject {
    */
   private sendExpose(action: 'show' | 'hide' | 'toggle', clientId?: string, all = false): boolean {
     const msg = { type: 'expose' as const, action };
-    const ready = (id: string) => {
-      const c = this.clients.get(id);
-      return !!c && c.ready && c.transport.ready;
-    };
-    let targets: string[];
-    if (clientId) targets = [clientId];
-    else if (all) targets = [...this.clients.keys()];
-    else {
-      const last = this.lastActionClientId ?? this.lastInputClientId;
-      targets = last && ready(last) ? [last] : [...this.clients.keys()];
-    }
-    targets = targets.filter(ready);
+    const targets = this.clientsToTell(clientId, all ? undefined : this.lastActionClientId ?? this.lastInputClientId);
     for (const id of targets) this.sendToClient(msg, id);
     return targets.length > 0;
+  }
+
+  /**
+   * The ready clients something meant for one of them goes to: the one
+   * named, else the one the person last used, else (none was used, or it
+   * has gone) all of them.
+   */
+  private clientsToTell(clientId: string | undefined, last: string | undefined): string[] {
+    const ready = [...this.clients.values()].filter((c) => c.ready && c.transport.ready).map((c) => c.id);
+    if (clientId) return ready.filter((id) => id === clientId);
+    return last && ready.includes(last) ? [last] : ready;
   }
 
   private async dispatchGlobalShortcut(combo: string): Promise<void> {
@@ -2276,6 +2389,10 @@ IMPORTANT:
 
   // ── WebSocket management ────────────────────────────────────────────
 
+  protected override async onStop(): Promise<void> {
+    this.videoStreams.stop();
+  }
+
   private nextClientId(): string {
     return `client-${++this.clientCounter}`;
   }
@@ -2339,6 +2456,7 @@ IMPORTANT:
       coalescedDrops: 0,
       lastCoalesceLog: 0,
       sentBlobs: new Set(),
+      videoChannel: false,
     };
     this.clients.set(clientId, conn);
     log.info(`Client ${clientId} connected (${this.clients.size} total)`);
@@ -2359,6 +2477,7 @@ IMPORTANT:
     newTransport.onClose(() => {
       this.clients.delete(clientId);
       this.hoverSurfaceByClient.delete(clientId);
+      this.videoStreams.screenGone(clientId);
       log.info(`Client ${clientId} disconnected (${this.clients.size} remaining)`);
       // Release resize grab if this client owned it
       if (this.mouseGrabClientId === clientId) {
@@ -2412,6 +2531,22 @@ IMPORTANT:
     const client = this.clients.get(clientId);
     if (!client || !client.ready || !client.transport.ready) return;
     this.enqueueForClient(client, msg);
+  }
+
+  /**
+   * Send a screen one of its video messages. With a video channel they never
+   * wait behind the desktop's frames, nor the desktop behind them. Frames on
+   * that channel carry their own string table: the connection's codec pair
+   * follows the main channel's order.
+   */
+  private deliverVideo(clientId: string, msg: VideoStreamMsg): void {
+    const client = this.clients.get(clientId);
+    if (!client || !client.ready || !client.transport.ready) return;
+    if (client.videoChannel && client.transport.sendVideo) {
+      client.transport.sendVideo(new WireEncoder().encodeFrame(msg, false));
+    } else {
+      this.enqueueForClient(client, msg);
+    }
   }
 
   /**
@@ -3170,6 +3305,38 @@ IMPORTANT:
     }
   }
 
+  /**
+   * A node in a window was pressed: focus and raise the window, as a press
+   * on the window itself does. Otherwise whatever had the focus keeps it,
+   * and gets what is typed or pasted next. Click-through surfaces never
+   * take the focus from a press.
+   */
+  private focusPressedNodesWindow(surfaceId: string | undefined): void {
+    const state = surfaceId ? this.surfaces.get(surfaceId) : undefined;
+    if (!state || state.inputPassthrough) return;
+    this.yieldStackAbove(state);
+    if (this.focusedSurface !== state.surfaceId) this.handleFocus(state.objectId, state.surfaceId);
+    if (this.windowManagerId) {
+      this.send(event(this.id, this.windowManagerId, 'raiseWindow', { surfaceId: state.surfaceId }));
+    }
+  }
+
+  /**
+   * The focus moved to another surface (a dialog opened, say): a node that
+   * had the keys to itself gives them up, so what is typed goes where the
+   * person sees the focus. Moving it to a surface of the node's own object,
+   * or to the node's window, changes nothing for the node.
+   */
+  private releaseNodeFocusFor(surfaceId: string, objectId: AbjectId): void {
+    const f = this.focusedNode;
+    if (!f?.exclusive || (f.scope === 'window' && f.surfaceId === surfaceId)) return;
+    const owner = f.scope === 'world'
+      ? f.ownerId
+      : f.surfaceId ? this.surfaces.get(f.surfaceId)?.sceneContributors.get(f.nodeId) : undefined;
+    if (owner === objectId) return;
+    this.setFocusedNode(undefined);
+  }
+
   // ── Interaction: retained-node lookups, dragging, stacking, attaching ──
 
   /** The retained node map a node target lives in (window subtree or world namespace). */
@@ -3561,6 +3728,7 @@ IMPORTANT:
     }
 
     const oldFocus = this.focusedSurface;
+    if (oldFocus !== surfaceId) this.releaseNodeFocusFor(surfaceId, objectId);
     this.focusedSurface = surfaceId;
     if (glowColor) this.focusGlowColor = glowColor;
     if (typeof glowRadius === 'number') this.focusGlowRadius = glowRadius;
@@ -3811,6 +3979,7 @@ IMPORTANT:
       case 'input': {
         const t = (msg as InputMsg).inputType;
         if (t === 'mousedown' || t === 'keydown' || t === 'wheel') this.lastActionClientId = clientId;
+        if (t === 'mousedown' || t === 'keydown') this.lastPressClientId = clientId;
         this.handleFrontendInput(msg as InputMsg, clientId);
         break;
       }
@@ -3820,6 +3989,14 @@ IMPORTANT:
         if (client) this.handleFrameAck(client, msg.n);
         break;
       }
+
+      case 'videoAck':
+        if (Array.isArray(msg.seqs)) this.videoStreams.acknowledge(clientId, msg.seqs);
+        break;
+
+      case 'videoDecodes':
+        if (msg.codecs && typeof msg.codecs === 'object') this.videoStreams.setDecodes(clientId, msg.codecs);
+        break;
 
       case 'needBlob': {
         const client = this.clients.get(clientId);
@@ -3986,6 +4163,7 @@ IMPORTANT:
         }
         log.info(`Client ${clientId} ready (${this.clients.size} total)`);
         this.replayStateToClient(clientId);
+        this.videoStreams.screenReady(clientId);
         // A ready client means live display info — dependents sizing UI to the
         // display (e.g. the sidebar dock) re-measure on this signal.
         this.emitFrontendClientsChanged();
@@ -4089,7 +4267,11 @@ IMPORTANT:
         // cached index.html after a deploy is distinguishable in the log.
         const h = msg as HelloMsg;
         const helloClient = this.clients.get(clientId);
-        if (helloClient) helloClient.mobile = h.client?.mobile === true;
+        if (helloClient) {
+          helloClient.mobile = h.client?.mobile === true;
+          helloClient.videoChannel = h.client?.video?.channel === true && helloClient.transport.sendVideo !== undefined;
+          this.videoStreams.setSupport(clientId, { acks: h.client?.video?.acks === true });
+        }
         log.info(`[backend-ui] client hello: bundle=${h.client?.bundle ?? 'unknown'} ua=${h.client?.userAgent ?? 'unknown'} mobile=${h.client?.mobile === true} clientId=${clientId}`);
         break;
       }
@@ -4123,6 +4305,8 @@ IMPORTANT:
     if (entry.received < entry.chunkCount) return;
 
     this.fileUploads.delete(msg.uploadId);
+    // A pasted picture goes where the keys go, and a node takes only text.
+    if (entry.toFocusedWidget && this.focusedNode?.exclusive) return;
     const base64 = entry.chunks.join('');
     const owner = this.surfaces.get(entry.surfaceId)?.objectId;
     if (!owner) {
@@ -4240,6 +4424,7 @@ IMPORTANT:
       // Selection: a clicked node takes keyboard focus until focus moves. A
       // focusable node (or one inside a focusable group) takes it exclusively.
       if (msg.inputType === 'mousedown') {
+        if (target.scope === 'window') this.focusPressedNodesWindow(target.surfaceId);
         const nodes = this.retainedNodes(target);
         const exclusive = !!nodes && !!this.retainedFindUp(nodes, msg.nodeId, (p) => p.focusable === true);
         this.setFocusedNode({ ...target, exclusive });
@@ -4279,6 +4464,18 @@ IMPORTANT:
       });
       // A focusable node owns the keyboard: the window under it gets nothing.
       if (this.focusedNode.exclusive) return;
+    }
+
+    // A paste goes where the keys go: to the focusable node holding them,
+    // and never to whatever text field had the focus before it.
+    if (msg.inputType === 'paste' && this.focusedNode?.exclusive) {
+      this.deliverNodeEvent(this.focusedNode, {
+        type: 'paste',
+        nodeId: this.focusedNode.nodeId,
+        world: this.focusedNode.scope === 'world',
+        pasteText: msg.pasteText,
+      });
+      return;
     }
 
     const inputEvent: InputEvent = {

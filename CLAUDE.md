@@ -23,7 +23,7 @@ pnpm incarnate:server             # Package the desktop edition for a server (op
 pnpm forge <dir>                  # Build, check and install a package (WASM or script) into .abjects/extensions
 pnpm smelt                        # Rebuild the bundled native KnowledgeBase (native/knowledge-base)
 pnpm typecheck                    # tsc --noEmit
-pnpm test                         # The existing node:test suite (src/**/*.test.ts, client/*.test.ts)
+pnpm test                         # The existing node:test suite (src/**/*.test.ts, client/*.test.ts, cli/*.test.ts, server/*.test.ts)
 ```
 
 Two editions share one bootstrap. **Desktop** (`server/index.ts`, also what

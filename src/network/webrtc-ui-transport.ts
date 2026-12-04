@@ -22,6 +22,7 @@ export type UIWireDataLike = string | Uint8Array;
  */
 export interface UITransportLike {
   send(data: UIWireDataLike): void;
+  sendVideo?(data: Uint8Array): void;
   onMessage(handler: (data: UIWireDataLike) => void): void;
   onClose(handler: () => void): void;
   close(code?: number, reason?: string): void;
@@ -54,6 +55,15 @@ export class WebRTCUITransport implements UITransportLike {
   send(data: UIWireDataLike): void {
     if (this._closed) return;
     void this.peer.sendRaw(data).catch(() => {
+      this._closed = true;
+      this.closeHandler?.();
+    });
+  }
+
+  /** Video goes on a channel of its own (PeerTransport.sendVideo). */
+  sendVideo(data: Uint8Array): void {
+    if (this._closed) return;
+    void this.peer.sendVideo(data).catch(() => {
       this._closed = true;
       this.closeHandler?.();
     });

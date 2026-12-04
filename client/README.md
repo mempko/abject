@@ -64,6 +64,11 @@ reaches a desktop over WebRTC.
   per animation frame (`frameAck`). The backend stops flushing to a client
   that falls behind and coalesces queued repaints, so a slow or hidden tab
   catches up to the latest state instead of a backlog.
+- **Video.** Packets with a `seq` are acknowledged one by one (`videoAck`),
+  once the decoder has room. A client that falls behind is skipped until it
+  has caught up (`server/video-streams.ts`). `hello` says what the client
+  supports. Over WebRTC they use a second DataChannel, where each frame has
+  its own string table because it is not in order with the rest.
 - **Images.** Draw commands carry `abx:sha256:<hash>` refs; the bytes arrive
   once per connection as `imageBlob` and are cached as object URLs (300
   entries). A command for an evicted hash asks again with `needBlob`.
@@ -106,6 +111,11 @@ reaches a desktop over WebRTC.
   Ctrl/Cmd+K (command palette), Ctrl/Cmd+` (window switcher), F3 or Ctrl+Up
   (Exposé). Phone mode: touch gestures, pinch zoom, Exposé, and a hidden input
   as the keyboard proxy.
+- **`video-streams.ts`**: `ClientVideoStreams`, one WebCodecs decoder per live
+  video stream, drawn into a canvas the compositor shows. Frees it when the
+  stream closes or the connection starts over, acknowledges packets as its
+  decoders take them, and answers which codecs it decodes. VP8 is taken as
+  BT.709.
 - **`clipboard-shortcuts.ts`**: `shouldDeferToBrowserClipboard()` and
   `isApplePlatform()`. Decides whether a keydown event should be left to the
   browser's native clipboard events (`paste`/`copy`/`cut`) instead of being
@@ -114,7 +124,8 @@ reaches a desktop over WebRTC.
   selection, so `Ctrl+C` reaches terminals as interrupt (`\x03`) when nothing
   is selected.
 - **`transport.ts`**: the `ClientTransport` interface (`connect`, `send`,
-  `onMessage`, `onOpen` on every (re)open, `onClose`, `close`, `ready`, `kind`).
+  `onMessage`, `onOpen` on every (re)open, `onClose`, `close`, `ready`, `kind`,
+  and `onVideo` where video has a channel of its own: WebRTC).
 - **`ws-transport.ts`**: `WebSocketClientTransport`, with backoff that
   reconnects at once when the tab becomes visible or the network returns.
 - **`webrtc-transport.ts`**: `WebRTCClientTransport`. Signaling plus the

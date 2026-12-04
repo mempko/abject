@@ -124,8 +124,14 @@ export async function loadLibAv(): Promise<LibAvLike> {
 
 /**
  * Convert straight RGBA pixels to planar YUV 4:2:0, the only layout libvpx
- * encodes. BT.601 coefficients in integer maths: a 1280x720 frame converts in
- * a couple of milliseconds, which keeps it off the critical path of a capture.
+ * encodes. A 1280x720 frame converts in a couple of milliseconds, which keeps
+ * it off the critical path of a capture.
+ *
+ * The colours are BT.709, limited range. VP8 has no field that says so, and
+ * Chromium's VideoDecoder takes VP8 as BT.709: with BT.601 here, as this had
+ * before, rgb(0,120,60) came out as rgb(0,105,59). The client also names
+ * BT.709 when it configures its decoder (client/video-streams.ts), for
+ * browsers that would assume something else.
  *
  * VP8 requires even dimensions, and the chroma planes hold one sample per
  * 2x2 block of pixels.
@@ -181,9 +187,8 @@ export function rgbaToPlanarYuv420p(
         const gAvg = (g0 + g1 + g2 + g3) / 4;
         const bAvg = (b0 + b1 + b2 + b3) / 4;
         const cIndex = ySize + chromaRow + x / 2;
-        out[cIndex] = clampByte(128 + ((-38 * rAvg - 74 * gAvg + 112 * bAvg) / 256));
-        out[ySize + cSize + chromaRow + x / 2] =
-          clampByte(128 + ((112 * rAvg - 94 * gAvg - 18 * bAvg) / 256));
+        out[cIndex] = chromaBlue(rAvg, gAvg, bAvg);
+        out[ySize + cSize + chromaRow + x / 2] = chromaRed(rAvg, gAvg, bAvg);
       }
     }
   } else {
@@ -212,9 +217,8 @@ export function rgbaToPlanarYuv420p(
         const gAvg = (g0 + g1 + g2 + g3) / 4;
         const bAvg = (b0 + b1 + b2 + b3) / 4;
         const cIndex = ySize + chromaRow + x / 2;
-        out[cIndex] = clampByte(128 + ((-38 * rAvg - 74 * gAvg + 112 * bAvg) / 256));
-        out[ySize + cSize + chromaRow + x / 2] =
-          clampByte(128 + ((112 * rAvg - 94 * gAvg - 18 * bAvg) / 256));
+        out[cIndex] = chromaBlue(rAvg, gAvg, bAvg);
+        out[ySize + cSize + chromaRow + x / 2] = chromaRed(rAvg, gAvg, bAvg);
       }
     }
   }
@@ -234,7 +238,15 @@ function luma(r: number, g: number, b: number): number {
   // limited range by default by both ffmpeg and a browser's VideoDecoder, so
   // full-range luma here made every decoded frame visibly darker and flatter
   // than the page it came from (measured: source 18, decoded 10).
-  return clampByte(16 + (66 * r + 129 * g + 25 * b) / 256);
+  return clampByte(16 + (47 * r + 157 * g + 16 * b) / 256);
+}
+
+function chromaBlue(r: number, g: number, b: number): number {
+  return clampByte(128 + (-26 * r - 86 * g + 112 * b) / 256);
+}
+
+function chromaRed(r: number, g: number, b: number): number {
+  return clampByte(128 + (112 * r - 102 * g - 10 * b) / 256);
 }
 
 function clampByte(value: number): number {

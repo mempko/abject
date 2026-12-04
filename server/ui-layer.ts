@@ -21,7 +21,7 @@ import { NodeWebSocketServer } from '../src/network/websocket-server.js';
 import { allowOrigins, clientOriginsFromEnv } from '../src/network/origin-policy.js';
 import { NodeWorkerAdapter } from './node-worker-adapter.js';
 import { DedicatedWorkerBridge } from '../src/runtime/dedicated-worker-bridge.js';
-import { toUIWireData, postUIWireData, normalizeWsPayload } from './ui-transport.js';
+import { toUIWireData, postUIWireData, postUIVideo, forwardUIData, normalizeWsPayload } from './ui-transport.js';
 import type { UITransportLike } from '../src/network/webrtc-ui-transport.js';
 import type { BootContext, HealthResponder, UiLayer } from './boot.js';
 import { BrowserWindowHost } from '../src/objects/capabilities/browser-window-host.js';
@@ -369,7 +369,7 @@ export function createDesktopUi(): UiLayer {
           postUIWireData(port1, data);
         });
         port1.on('message', (data: unknown) => {
-          if (transport.ready) transport.send(toUIWireData(data));
+          if (transport.ready) forwardUIData(data, transport);
         });
 
         transport.onClose(() => port1.close());
@@ -413,6 +413,10 @@ export function createDesktopUi(): UiLayer {
         send(data: string | Uint8Array): void {
           if (closed) return;
           postUIWireData(port, data);
+        },
+        sendVideo(data: Uint8Array): void {
+          if (closed) return;
+          postUIVideo(port, data);
         },
         onMessage(handler) { msgHandler = handler; },
         onClose(handler) { closeHandler = handler; },

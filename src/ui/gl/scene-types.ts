@@ -544,7 +544,7 @@ function validateMotionParams(id: string, params: Record<string, unknown>, kind:
 
 /**
  * Validate the interaction and placement params any node kind may carry
- * (draggable, raiseOnClick, focusable, cursor, clip, zIndex). Returns
+ * (draggable, raiseOnClick, focusable, middleButton, cursor, clip, zIndex). Returns
  * [key, message] pairs. Only these NEW params are checked here, so inputs
  * that validated before still do.
  */
@@ -580,7 +580,7 @@ function validateInteraction(id: string, params: Record<string, unknown>): Array
       }
     }
   }
-  for (const k of ['raiseOnClick', 'focusable'] as const) {
+  for (const k of ['raiseOnClick', 'focusable', 'middleButton'] as const) {
     if (params[k] !== undefined && typeof params[k] !== 'boolean') {
       out.push([`${id}:${k}`, `'${id}': params.${k} must be true|false`]);
     }

@@ -971,14 +971,17 @@ canvas beneath them. Add interactive:true to a mesh's params to make it an
 input target; then the window's owner receives 'nodeInput'
 events — payload { type, nodeId, x, y, key?, code?, button?, windowId }
 where type is mousedown|mouseup|mousemove|mouseenter|mouseleave|focus|blur|
-keydown|keyup. Clicking an interactive mesh selects it; keyboard routes to it
+keydown|keyup|wheel|paste. Clicking an interactive mesh focuses and raises
+the window and selects the mesh; keyboard routes to it
 until the user clicks elsewhere. Drag capture is built in: after mousedown on a mesh,
 mousemove streams to it until mouseup — drag = position [startX + dx,
 startY + dy, z], both axes same sign.
 Or let the desktop do the dragging: params.draggable:true (or { plane, axis,
 bounds, snap, inertia }) moves the node in the browser at full frame rate and
 sends you dragStart / dragMove / dragEnd with its new position. focusable:true
-makes a pressed node the only keyboard receiver; 'wheel' events carry deltaX /
+makes a pressed node the only receiver of keys and pasted text ('paste' with
+pasteText), until something else gets the focus; middleButton:true sends it
+middle clicks, which otherwise pan the desktop; 'wheel' events carry deltaX /
 deltaY; clip:'window' lets a node cover the title bar and clip:'none' pops it
 out of the window (depth-correct against the windows above).
 RIDING 3D: attachTo({ scope: 'world', nodeId, offset? }) hangs this whole

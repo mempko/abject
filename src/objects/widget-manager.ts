@@ -647,6 +647,7 @@ export class WidgetManager extends Abject {
                 description: 'Open a URL in the user\'s browser. Example: await this.call(this.dep("WidgetManager"), "openUrl", { url: "https://example.com" })',
                 parameters: [
                   { name: 'url', type: { kind: 'primitive', primitive: 'string' }, description: 'URL to open in a new browser tab' },
+                  { name: 'clientId', type: { kind: 'primitive', primitive: 'string' }, description: 'The screen to open it on (see UIServer listFrontendClients). By default, the one last clicked or typed on', optional: true },
                 ],
                 returns: { kind: 'primitive', primitive: 'boolean' },
               },
@@ -1292,9 +1293,9 @@ export class WidgetManager extends Abject {
     });
 
     this.on('openUrl', async (msg: AbjectMessage) => {
-      const { url } = msg.payload as { url: string };
+      const { url, clientId } = msg.payload as { url: string; clientId?: string };
       if (!this.uiServerId) return false;
-      this.send(event(this.id, this.uiServerId, 'openUrl', { url }));
+      this.send(event(this.id, this.uiServerId, 'openUrl', { url, clientId }));
       return true;
     });
 
@@ -2670,7 +2671,7 @@ Draw:     this.call(canvasId, 'draw', { commands: [{ type, surfaceId: 'c', param
           INPUT: nodes are decorative by default and pass clicks through. interactive: true makes a node (mesh,
           model, text, label, line, canvas) an input target; implement nodeInput(msg) with payload { type,
           nodeId, hitNodeId?, x, y, button?, key?, code?, deltaX?, deltaY?, position?, world?, windowId? }, type
-          'mousedown'|'mouseup'|'mousemove'|'mouseenter'|'mouseleave'|'focus'|'blur'|'keydown'|'keyup'|'wheel'
+          'mousedown'|'mouseup'|'mousemove'|'mouseenter'|'mouseleave'|'focus'|'blur'|'keydown'|'keyup'|'wheel'|'paste'
           and, for dragged nodes, 'dragStart'|'dragMove'|'dragEnd'. Window-subtree hits arrive at whoever added the
           node; world hits at the node's owner. Picking is real ray casting (exact for plane, sphere, box and
           custom geometry; a bounding box for the other shapes).
@@ -2679,7 +2680,9 @@ Draw:     this.call(canvasId, 'draw', { commands: [{ type, surfaceId: 'c', param
           the whole group); you get dragStart, dragMove (about 10 per second) and dragEnd with position, the
           node's new transform.position. Save it in this.data if it should survive a restart. raiseOnClick: true
           brings a stacked world object forward when pressed (draggable does too). focusable: true gives a
-          pressed node the keyboard exclusively. cursor: 'pointer'|'grab'|'crosshair'|... sets the hover cursor.
+          pressed node the keyboard exclusively, and pasted text ('paste' with pasteText), until something else
+          gets the focus. Pressing a window's node focuses and raises the window. middleButton: true sends the
+          node middle clicks, which otherwise pan the desktop. cursor: 'pointer'|'grab'|'crosshair'|... sets the hover cursor.
           WINDOWS RIDING 3D: a whole window (widgets and all, still clickable) can ride one of your world nodes:
             this.call(windowId, 'attachTo', { scope: 'world', nodeId: 'dock', offset: [0, 0, 40] })
           Animate, drag or update the node and the window travels, tilts and turns with it; attachTo({ detach:

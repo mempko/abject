@@ -7,7 +7,7 @@
 import { MessageChannel } from 'node:worker_threads';
 import { RemoteUIAccess } from '../src/objects/remote-ui-access.js';
 import type { UITransportLike } from '../src/network/webrtc-ui-transport.js';
-import { toUIWireData, postUIWireData } from '../server/ui-transport.js';
+import { forwardUIData, postUIWireData } from '../server/ui-transport.js';
 import { setRemoteUiBuilder } from './p2p-worker-runtime.js';
 
 setRemoteUiBuilder(async ({ objectId, typeId, registryId, bus, post }) => {
@@ -22,7 +22,7 @@ setRemoteUiBuilder(async ({ objectId, typeId, registryId, bus, post }) => {
 
     transport.onMessage((data) => postUIWireData(port1, data));
     port1.on('message', (data) => {
-      if (transport.ready) transport.send(toUIWireData(data));
+      if (transport.ready) forwardUIData(data, transport);
     });
 
     transport.onClose(() => port1.close());

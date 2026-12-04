@@ -3135,7 +3135,7 @@ export class Compositor {
 
   /**
    * Register a canvas that a decoded video stream paints into — the web
-   * viewer's VP8 stream, decoded by WebCodecs into an offscreen canvas. The
+   * viewer's page, or any stream an abject opened, decoded by WebCodecs. The
    * stream's videoFrame region blits it whenever a new frame is stamped, so
    * the decoded picture reaches the surface exactly like a video element's.
    */
@@ -3158,7 +3158,9 @@ export class Compositor {
     this.decodedStamps.delete(videoId);
     this.videoRegions.delete(videoId);
     for (const [key, region] of this.layerVideoRegions) {
-      if (region.videoId === videoId) this.layerVideoRegions.delete(key);
+      if (region.videoId !== videoId) continue;
+      this.layerVideoRegions.delete(key);
+      this.decodedStamps.delete(`layer:${key}`);
     }
   }
 
@@ -7446,6 +7448,12 @@ void main() { fragColor = vec4(0.0); }`));
   nodeFocusable(hit: NodeHit): boolean {
     const node = this.nodeOfHit(hit);
     return !!node && this.sceneStore.findUp(node, (p) => p.focusable === true) !== undefined;
+  }
+
+  /** Whether the middle button goes to this node (`middleButton` on it or an ancestor) instead of panning. */
+  nodeTakesMiddleButton(hit: NodeHit): boolean {
+    const node = this.nodeOfHit(hit);
+    return !!node && this.sceneStore.findUp(node, (p) => p.middleButton === true) !== undefined;
   }
 
   /**
