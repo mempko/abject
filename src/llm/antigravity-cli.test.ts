@@ -6,6 +6,7 @@ import os from 'node:os';
 import { AntigravityCliProvider, AGY_TIER_MODELS, agyModelSupportsVision } from './antigravity-cli.js';
 import { peekCachedModels, resetModelDiscoveryCache } from './cli-model-discovery.js';
 import { NativeToolAbandonedError, type LLMMessage } from './provider.js';
+import { resolveTierModels } from './tier-resolver.js';
 import { LLMObject } from '../objects/llm-object.js';
 
 /** A stand-in agy: records the prompt it was given, then reports a denied native tool and no answer. */
@@ -85,19 +86,128 @@ test('every id the catalog ever shipped is either still listed or migrated to a 
   }
 });
 
-test('tripwire (AGY_LIVE=1): the installed agy accepts every catalog id, tier default and migration target', { skip: process.env.AGY_LIVE !== '1' && 'set AGY_LIVE=1 to check the installed agy' }, async () => {
+test('tierRules: Neon first, then Hydrogen, never Argon, on every catalog shape', () => {
+  resetModelDiscoveryCache();
+  const desc = new AntigravityCliProvider().describe();
+  assert.ok(desc.tierRules, 'AntigravityCliProvider should declare tierRules');
+  const pick = (keep: (id: string) => boolean) => {
+    const r = resolveTierModels(desc, desc.models.filter(m => keep(m.id)));
+    return { smart: r.smart.model, code: r.code.model, balanced: r.balanced.model, fast: r.fast.model };
+  };
+
+  // A Neon plan (agy 1.5.20: Neon, Hydrogen, Carbon, Claude; no Argon or 3.8 Flash).
+  assert.deepEqual(pick(id => !/argon|3\.8-flash|gpt-oss/.test(id)), {
+    smart: 'gemini-4-neon-high', code: 'gemini-4-neon-high',
+    balanced: 'gemini-4-neon-medium', fast: 'gemini-4-neon-low',
+  });
+  // Hydrogen is next when a plan lists no Neon.
+  assert.deepEqual(pick(id => !/neon|argon|3\.8-flash/.test(id)), {
+    smart: 'gemini-4-hydrogen-high', code: 'gemini-4-hydrogen-high',
+    balanced: 'gemini-4-hydrogen-medium', fast: 'gemini-4-hydrogen-low',
+  });
+  // A plan that lists Argon and 3.8 Flash but no Gemini 4 Neon/Hydrogen/Carbon routes to 3.8 Flash.
+  assert.deepEqual(pick(id => !/neon|hydrogen|carbon/.test(id)), {
+    smart: 'gemini-3.8-flash-high', code: 'gemini-3.8-flash-high',
+    balanced: 'gemini-3.8-flash-medium', fast: 'gemini-3.8-flash-low',
+  });
+  // A catalog of Argon alone resolves to nothing here: the Neon pin stands, and the
+  // call-time check (next test) drops it so agy picks.
+  const argonOnly = resolveTierModels(desc, desc.models.filter(m => m.id.includes('argon')));
+  for (const r of Object.values(argonOnly)) assert.equal(r.source, 'pinned');
+  // A later Gemini line, with none of the named ones listed, is picked up by the family rule over Argon.
+  const future = resolveTierModels(desc, [
+    { id: 'gemini-5-xenon-high', name: 'Gemini 5 Xenon (High)' },
+    { id: 'gemini-4-argon-high', name: 'Gemini 4 Argon (High)' },
+  ]);
+  assert.equal(future.smart.model, 'gemini-5-xenon-high');
+
+  // Whatever subset of the catalog a plan exposes, no tier resolves to Argon.
+  const ids = desc.models.map(m => m.id);
+  for (let mask = 0; mask < 64; mask++) {
+    const families = ['neon', 'hydrogen', 'carbon', 'argon', '3.8-flash', 'claude'].filter((_, i) => mask & (1 << i));
+    const r = resolveTierModels(desc, desc.models.filter(m => families.some(f => m.id.includes(f))));
+    for (const t of Object.values(r)) assert.ok(!t.model.includes('argon'), `${families.join('+')} -> ${t.model}`);
+  }
+  assert.ok(ids.includes('gemini-4-argon-high'), 'Argon stays in the catalog: user-selectable, just never routed to');
+});
+
+/** A stand-in agy whose `models` lists the given ids (or fails), and which records each --print argv. */
+async function fakePlanAgy(root: string, models: string[] | 'fail', argvLog: string): Promise<string> {
+  const bin = path.join(root, 'fake-plan-agy');
+  await fs.writeFile(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === 'models') {
+  const models = ${JSON.stringify(models)};
+  if (models === 'fail') process.exit(1);
+  process.stdout.write(models.map(id => id + '\\t' + id).join('\\n') + '\\n');
+  process.exit(0);
+}
+fs.appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(args) + '\\n');
+process.stdin.resume().on('end', () => {
+  process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'ok', usage: { input_tokens: 1, output_tokens: 1 } } }) + '\\n');
+  process.exit(0);
+});
+`);
+  await fs.chmod(bin, 0o755);
+  return bin;
+}
+
+test('a tier pin the live catalog lacks is re-resolved from it, never sent to a plan that cannot run it', async () => {
+  const modelFlag = async (models: string[] | 'fail', options: Record<string, unknown>) => {
+    resetModelDiscoveryCache();
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'abject-agy-plan-'));
+    const argvLog = path.join(root, 'argv.ndjson');
+    try {
+      const provider = new AntigravityCliProvider({ bin: await fakePlanAgy(root, models, argvLog), idleTimeoutMs: 5000 });
+      await provider.complete([{ role: 'user', content: 'hi' }], options);
+      for await (const _ of provider.stream([{ role: 'user', content: 'hi' }], options)) { /* drain */ }
+      const reported = provider.resolveModel(options);
+      const runs = (await fs.readFile(argvLog, 'utf8')).trim().split('\n').map(l => JSON.parse(l) as string[]);
+      assert.equal(runs.length, 2);
+      const flags = runs.map(a => (a.includes('--model') ? a[a.indexOf('--model') + 1] : undefined));
+      assert.equal(flags[0], flags[1], 'complete() and stream() choose the same model');
+      assert.equal(reported, flags[0] ?? 'auto', 'resolveModel (what the ledger records) names the model actually sent');
+      return flags[0];
+    } finally {
+      resetModelDiscoveryCache();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  };
+  const neonPlan = ['gemini-4-neon-high', 'gemini-4-neon-medium', 'gemini-4-neon-low', 'gemini-4-hydrogen-high'];
+  const argonFlashPlan = ['gemini-4-argon-high', 'gemini-4-argon-medium', 'gemini-3.8-flash-high', 'gemini-3.8-flash-medium', 'gemini-3.8-flash-low', 'claude-opus-5-5-high'];
+
+  // A plan that lists the pin runs the pin.
+  assert.equal(await modelFlag(neonPlan, { tier: 'smart' }), 'gemini-4-neon-high');
+  // A plan without Neon gets the ladder's pick from its own catalog, never Argon.
+  assert.equal(await modelFlag(argonFlashPlan, { tier: 'smart' }), 'gemini-3.8-flash-high');
+  assert.equal(await modelFlag(argonFlashPlan, { tier: 'code' }), 'gemini-3.8-flash-high');
+  assert.equal(await modelFlag(argonFlashPlan, { tier: 'fast' }), 'gemini-3.8-flash-low');
+  // The pin arriving as an explicit model (LLMObject's recommendation before discovery) is re-resolved the same way.
+  assert.equal(await modelFlag(argonFlashPlan, { model: 'gemini-4-neon-medium' }), 'gemini-3.8-flash-medium');
+  // Nothing in the catalog fits: agy picks, rather than a model it would reject.
+  assert.equal(await modelFlag(['claude-opus-5-5-high'], { tier: 'smart' }), undefined);
+  assert.equal(await modelFlag(['gemini-4-argon-high'], { tier: 'smart' }), undefined);
+  // A model the person chose is sent as chosen, listed or not.
+  assert.equal(await modelFlag(neonPlan, { model: 'gemini-4-argon-high' }), 'gemini-4-argon-high');
+  // Discovery failing leaves the pin as it was.
+  assert.equal(await modelFlag('fail', { tier: 'smart' }), 'gemini-4-neon-high');
+});
+
+test('tripwire (AGY_LIVE=1): every tier finds a model on the installed agy\'s plan, and every listed Gemini id is in the catalog', { skip: process.env.AGY_LIVE !== '1' && 'set AGY_LIVE=1 to check the installed agy' }, async () => {
   resetModelDiscoveryCache();
   const provider = new AntigravityCliProvider();
-  const builtIn = provider.describe();
   // listModels() runs the provider's own `agy models` discovery; a cache entry means it really ran.
-  const live = new Set((await provider.listModels()).map(m => m.id));
+  const live = await provider.listModels();
   assert.ok(peekCachedModels('antigravity-cli') !== undefined, '`agy models` discovery did not run (agy missing or failing?)');
-  const required = new Map<string, string>();
-  for (const m of builtIn.models) if (m.id !== 'auto') required.set(m.id, 'catalog');
-  for (const [tier, id] of Object.entries(AGY_TIER_MODELS)) required.set(id, `tier ${tier}`);
-  for (const [from, to] of Object.entries(builtIn.modelMigrations ?? {})) required.set(to, `migration from ${from}`);
-  for (const [id, why] of required) {
-    assert.ok(live.has(id), `${id} (${why}) is not in \`agy models\` — update AGY_MODELS / AGY_TIER_MODELS / modelMigrations`);
+  const desc = provider.describe();
+  for (const [tier, r] of Object.entries(resolveTierModels(desc, live))) {
+    assert.notEqual(r.source, 'pinned', `tier ${tier}: no model on this plan matches AGY_TIER_RULES — update the ladder`);
+    assert.ok(!r.model.includes('argon'), `tier ${tier} resolved to Argon`);
+  }
+  const known = new Set(desc.models.map(m => m.id));
+  for (const m of live) {
+    if (/^gemini-\d/.test(m.id)) assert.ok(known.has(m.id), `${m.id} is listed by agy but not in AGY_MODELS — add it`);
   }
   resetModelDiscoveryCache();
 });
