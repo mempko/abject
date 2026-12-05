@@ -3698,7 +3698,10 @@ ${source}
           ? 'Capture and inspect this object through Screenshot.captureDesktop after the last deployment: it owns no window, so it is seen where it draws, on the desktop'
           : 'Capture and inspect this application through Screenshot.captureWindow after the last deployment; unrelated windows cannot verify it' };
       }
-      if (gate.ok && target && extra.state.draftSource) {
+      // Only a deployment leaves a revision to persist and compare. A loop that
+      // staged a draft and never deployed it (an investigate sketch) passed the
+      // gate as a report, so there is nothing here to reconcile.
+      if (gate.ok && target && extra.state.draftSource && extra.state.lastDeployedSource !== undefined) {
         if (!this.abjectStoreId) return {accepted:false,reason:'Durable snapshot service unavailable'};
         const persisted = await this.sendRequest<{ success: boolean; error?: string }>(target, 'persistSnapshot', { expectedSource: extra.state.lastDeployedSource }, 15000);
         if (!persisted.success) return { accepted: false, reason: persisted.error ?? 'Current application state could not be persisted' };
