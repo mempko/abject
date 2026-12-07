@@ -21,7 +21,14 @@ import { AbjectId, AbjectMessage, InterfaceId } from '../core/types.js';
 import { withKeyedLock } from '../core/keyed-lock.js';
 import { Abject, type PromptOutcome } from '../core/abject.js';
 import { request, event } from '../core/message.js';
-import { requireDefined, requireNonEmpty } from '../core/contracts.js';
+import {
+  require,
+  ensure,
+  invariant,
+  requireDefined,
+  requireNonEmpty,
+  requireNonNegative,
+} from '../core/contracts.js';
 import type { JobResult } from './job-manager.js';
 import { PROFILE_TAG } from '../core/knowledge.js';
 import type { EntryEvidence } from '../core/learning.js';
@@ -102,7 +109,7 @@ export interface AgentMessage {
   /** Set on the stable system message; see LLMMessage.cacheBreakpoint. */
   cacheBreakpoint?: boolean;
   /** Runtime-owned replacement for an already-observed page, never an LLM summary. */
-  retainedPage?: { payloadId: string; compact: string; seen?: boolean };
+  retainedPage?: { payloadId: string; compact: string; seen?: boolean; rangeKey?: string };
   /** Body was replaced by an elision stub at the soft budget threshold.
    *  Marks it so a later pass doesn't elide an already-elided message. */
   elided?: boolean;
@@ -306,6 +313,8 @@ export interface AgentTaskState {
 
   /** Signatures already nudged about, so the loop-detection steer fires once per pattern. */
   nudgedSignatures?: string[];
+  /** Line ranges read per file path since the last edit/write to that path, for repeated-read loop steering. */
+  fileReadHistory?: Record<string, Array<{ start: number; end: number; count: number }>>;
   /** Run of consecutive identical failures — same signature AND same error.
    *  Cleared by any success, any different failure, and any denial. */
   failStreak?: { signature: string; error: string; count: number };
@@ -1974,6 +1983,7 @@ The registered object must implement these handlers to participate in the agent 
       () => { void this.sweepStaleQueueSlots(); void this.deliverSessionOutbox().catch(err => log.warn('Session delivery deferred:', err)); },
       AgentAbject.QUEUE_SWEEP_INTERVAL_MS,
     );
+    this.queueSweepTimer.unref?.();
   }
 
   protected override async onStop(): Promise<void> {
@@ -4325,6 +4335,130 @@ The registered object must implement these handlers to participate in the agent 
         task.llmMessages.push({ role: 'user', content: '[Repeated evidence] Recent reads returned the same evidence despite differing requests. Reuse the retained result. Identify the remaining uncertainty and choose a discriminating observation, Ask the owner for help, or proceed from the findings. Reading related sources is appropriate when it adds evidence; no edit is required merely to show activity.' });
       }
     }
+    this.trackFileReadLoop(entry);
+  }
+
+  /**
+   * Detect repeated file/range re-reads with no intervening edit to that file.
+   * Unlike actionSignature or content-hash deduplication, this catches slightly
+   * shifted or alternating line-range re-reads (e.g. ping-ponging across slices
+   * of a large file) and resets whenever the file is edited or written.
+   */
+  private trackFileReadLoop(entry: TaskEntry): void {
+    requireDefined(entry, 'entry');
+    requireDefined(entry.state, 'entry.state');
+    const task = entry.state;
+    const action = task.action;
+    const result = task.lastResult;
+    if (!action || result?.success !== true) return;
+
+    const data = result.data && typeof result.data === 'object'
+      ? result.data as Record<string, unknown>
+      : undefined;
+    const rawActionPath = typeof action.path === 'string' ? action.path.trim() : '';
+    const rawDataPath = typeof data?.path === 'string' ? data.path.trim() : '';
+    const canonicalPath = rawDataPath || rawActionPath;
+    if (!canonicalPath) return;
+
+    if (action.action === 'edit' || action.action === 'write') {
+      if (task.fileReadHistory) {
+        const matchesPath = (stored: string): boolean =>
+          stored === canonicalPath || stored === rawActionPath
+          || (!!rawActionPath && (stored.endsWith(`/${rawActionPath}`) || canonicalPath.endsWith(`/${stored}`)));
+        for (const stored of Object.keys(task.fileReadHistory)) {
+          if (matchesPath(stored)) {
+            delete task.fileReadHistory[stored];
+          }
+        }
+        if (task.nudgedSignatures) {
+          task.nudgedSignatures = task.nudgedSignatures.filter(sig => {
+            if (!sig.startsWith('reread:')) return true;
+            const prefix = sig.slice('reread:'.length);
+            const pathPart = prefix.slice(0, prefix.lastIndexOf(':'));
+            return !matchesPath(pathPart);
+          });
+        }
+        ensure(
+          !Object.keys(task.fileReadHistory).some(matchesPath),
+          'edit/write must clear matching fileReadHistory entries',
+        );
+        ensure(
+          !(task.nudgedSignatures ?? []).some(sig => {
+            if (!sig.startsWith('reread:')) return false;
+            const prefix = sig.slice('reread:'.length);
+            return matchesPath(prefix.slice(0, prefix.lastIndexOf(':')));
+          }),
+          'edit/write must clear matching reread nudge signatures',
+        );
+      }
+      return;
+    }
+
+    if (action.action !== 'read') return;
+
+    const reqOffset = typeof action.offset === 'number' && Number.isFinite(action.offset) && action.offset > 0
+      ? Math.floor(action.offset) : 1;
+    const start = typeof data?.offset === 'number' && Number.isFinite(data.offset) && data.offset > 0
+      ? Math.floor(data.offset) : reqOffset;
+    const lineCount = typeof data?.lines === 'number' && Number.isFinite(data.lines) && data.lines > 0
+      ? Math.floor(data.lines)
+      : (typeof action.limit === 'number' && Number.isFinite(action.limit) && action.limit > 0
+        ? Math.floor(action.limit) : 200);
+    const end = start + lineCount - 1;
+    ensure(start >= 1 && end >= start, 'tracked file read range must satisfy 1 <= start <= end');
+
+    const byFile = (task.fileReadHistory ??= {});
+    const ranges = (byFile[canonicalPath] ??= []);
+
+    let matched: { start: number; end: number; count: number } | undefined;
+    for (const r of ranges) {
+      const overlap = Math.min(r.end, end) - Math.max(r.start, start) + 1;
+      const minSpan = Math.max(1, Math.min(r.end - r.start + 1, end - start + 1));
+      if (overlap >= Math.ceil(minSpan * 0.5)) {
+        r.count++;
+        r.start = Math.min(r.start, start);
+        r.end = Math.max(r.end, end);
+        matched = r;
+        break;
+      }
+    }
+    if (!matched) {
+      matched = { start, end, count: 1 };
+      ranges.push(matched);
+      if (ranges.length > 24) ranges.shift();
+    }
+    ensure(
+      matched.start >= 1 && matched.end >= matched.start && matched.count >= 1,
+      'tracked file read range entry must have valid bounds and positive count',
+    );
+    ensure(
+      ranges.length >= 1 && ranges.length <= 24,
+      'fileReadHistory per-file range list must stay bounded between 1 and 24 entries',
+    );
+
+    const totalRepeats = ranges.reduce((sum, r) => sum + Math.max(0, r.count - 1), 0);
+    const hitSliceThreshold = matched.count >= 3;
+    const hitFileThreshold = totalRepeats >= 3;
+    if (!hitSliceThreshold && !hitFileThreshold) return;
+
+    const milestone = Math.floor(Math.max(matched.count, totalRepeats) / 3);
+    ensure(milestone >= 1, 'repeated-read milestone must be at least 1 when threshold is met');
+    const nudgeKey = `reread:${canonicalPath}:${milestone}`;
+    if (!(task.nudgedSignatures ??= []).includes(nudgeKey)) {
+      task.nudgedSignatures.push(nudgeKey);
+      const displayPath = rawActionPath || canonicalPath;
+      const reason = hitSliceThreshold
+        ? `lines ${matched.start}-${matched.end} of ${displayPath} ${matched.count} times`
+        : `already-covered ranges of ${displayPath} (${totalRepeats} repeated reads across slices)`;
+      task.llmMessages.push({
+        role: 'user',
+        content: `[Repeated file read] You have re-read ${reason} without editing the file. Stop re-reading the same slices — reuse the code already in context (or read_chunk on a retained payload) and emit your edit action now, or explain what blocks the edit.`,
+      });
+      ensure(
+        task.nudgedSignatures.includes(nudgeKey),
+        'repeated-read nudge key must be recorded after steering message is appended',
+      );
+    }
   }
 
   /** Identical consecutive failures before the second, final-warning nudge. */
@@ -6224,10 +6358,18 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
     (entry.payloads ??= []).push({ id, text, kind, storedAt: Date.now() });
     // Checkpointing archives older bodies before removing them from memory.
     // Without a durable owner, retain them rather than advertise broken handles.
+    ensure(seq > previous, 'payload sequence number must strictly increase');
+    ensure(
+      Boolean(entry.payloads?.some(p => p.id === id)),
+      'storePayload must retain the newly created payload handle in entry.payloads',
+    );
+    this.checkTaskEntryInvariants(entry);
     return id;
   }
 
   private async archivePayloads(entry: TaskEntry): Promise<void> {
+    requireDefined(entry, 'entry');
+    requireDefined(entry.state, 'entry.state');
     if (!this.sessionStoreId || !entry.payloads) return;
     const excess = entry.payloads.length - AgentAbject.MAX_STORED_PAYLOADS;
     if (excess <= 0) return;
@@ -6251,16 +6393,37 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
     if (archivedIds.size > 0 && entry.payloads) {
       entry.payloads = entry.payloads.filter(p => !archivedIds.has(p.id));
     }
+    for (const id of archivedIds) {
+      ensure(
+        Boolean(entry.archivedPayloads?.[id]),
+        `archivePayloads must record archived reference for ${id} before evicting live copy`,
+      );
+      ensure(
+        !(entry.payloads?.some(p => p.id === id) ?? false),
+        `archivePayloads must evict live copy for archived payload ${id}`,
+      );
+    }
+    this.checkTaskEntryInvariants(entry);
   }
 
   private async loadPayload(entry: TaskEntry, id: string): Promise<StoredPayload | undefined> {
+    requireDefined(entry, 'entry');
+    require(typeof id === 'string', 'payload id must be a string');
     const live = entry.payloads?.find(p => p.id === id);
-    if (live) return live;
+    if (live) {
+      ensure(live.id === id && typeof live.text === 'string', 'live stored payload must match requested id and carry text');
+      return live;
+    }
     const ref = entry.archivedPayloads?.[id];
     if (!ref || !this.sessionStoreId) return undefined;
+    requireNonEmpty(ref.sessionId, 'archived payload sessionId');
     const payload = await this.request<StoredPayload | null>(request(this.id, this.sessionStoreId, 'readPayload', { sessionId: ref.sessionId, id }));
     if (!payload || payload.id !== id || typeof payload.text !== 'string') throw new Error(`Retained evidence ${id} is unavailable from TaskSession; do not infer its contents`);
     (entry.payloads ??= []).push(payload);
+    ensure(
+      payload.id === id && Boolean(entry.payloads?.some(p => p.id === id)),
+      'loadPayload must cache reloaded archived payload in entry.payloads',
+    );
     return payload;
   }
 
@@ -6437,8 +6600,9 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
     log.info(`[${agentName}] ${task.action?.action} ${result.success ? 'succeeded' : 'failed'}`);
     const pageId = task.action?.action === 'read_chunk' && typeof task.action.id === 'string' ? task.action.id
       : task.action?.action === 'read_context' ? (result.data as { payloadId?: string } | undefined)?.payloadId : undefined;
+    const rangeKey = this.pageRangeKey(task.action, result.data);
     task.llmMessages.push({ role: 'user', content: message, ...(pageId && result.success && message.length > 4000 ? {
-      retainedPage: { payloadId: pageId, compact: `[Previously read page]\n${JSON.stringify(task.action)}\n${message.slice(0, 600)}\n[Page body omitted from active context; repeat the recorded read action to reread it.]` },
+      retainedPage: { payloadId: pageId, ...(rangeKey ? { rangeKey } : {}), compact: `[Previously read page retained as ${pageId}; reread with read_chunk id=${pageId}. Original request: ${JSON.stringify(task.action)}]\n${message.slice(0, 600)}\n[Page body omitted from active context.]` },
     } : {}) });
     this.detectAndSteerOscillation(entry, agentName);
     // The message already contains this result. Do not append it again or
@@ -7017,9 +7181,25 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
 
     const pageId = task.lastResult.payloadMode === 'page' ? task.lastResult.payloadId : undefined;
     const page = pageId ? this.renderResultPayload(entry, task.lastResult) : undefined;
-    task.llmMessages.push({ role: 'user', content: `[Action Result]\n${resultStr}`, ...(pageId && page ? {
-      retainedPage: { payloadId: pageId, compact: `[Action Result]\n${resultStr.replace(page, `[Previously read page retained as ${pageId}; reread with read_chunk id=${pageId}. Original request: ${JSON.stringify(action)}]\n${page.slice(0, 600)}\n[Page body omitted from active context.]`)}` },
-    } : {}) });
+    const rangeKey = this.pageRangeKey(action, task.lastResult.data);
+    if (pageId && page) {
+      requireNonEmpty(pageId, 'retainedPage payloadId');
+      const compact = `[Action Result]\n${resultStr.replace(page, `[Previously read page retained as ${pageId}; reread with read_chunk id=${pageId}. Original request: ${JSON.stringify(action)}]\n${page.slice(0, 600)}\n[Page body omitted from active context.]`)}`;
+      ensure(compact.includes(`read_chunk id=${pageId}`), 'retainedPage compact stub must include read_chunk recovery hint');
+      ensure(!rangeKey || rangeKey.length > 0, 'retainedPage rangeKey must be non-empty when present');
+      task.llmMessages.push({
+        role: 'user',
+        content: `[Action Result]\n${resultStr}`,
+        retainedPage: { payloadId: pageId, ...(rangeKey ? { rangeKey } : {}), compact },
+      });
+      const pushed = task.llmMessages[task.llmMessages.length - 1];
+      ensure(
+        pushed.retainedPage?.payloadId === pageId && pushed.retainedPage.seen !== true,
+        'new retainedPage must start unseen with matching payloadId',
+      );
+    } else {
+      task.llmMessages.push({ role: 'user', content: `[Action Result]\n${resultStr}` });
+    }
   }
 
   /** Whole-conversation byte budget used when the routed model's context
@@ -7051,11 +7231,24 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
 
   /** The conversation as the model receives it, without the runtime's bookkeeping on each message. */
   private static forModel(messages: AgentMessage[]): AgentMessage[] {
-    return messages.map(({ retainedPage: _page, elided: _elided, stepObservation: _step, ...message }) => message);
+    require(Array.isArray(messages), 'forModel requires a messages array');
+    const out: AgentMessage[] = messages.map(({ retainedPage: _page, elided: _elided, stepObservation: _step, ...message }) => message);
+    ensure(out.length === messages.length, 'forModel must preserve message count');
+    ensure(
+      out.every(m => m.retainedPage === undefined && m.elided === undefined && m.stepObservation === undefined),
+      'forModel must strip runtime bookkeeping fields before sending messages to the model',
+    );
+    return out;
   }
 
   private markConversationObserved(entry: TaskEntry): void {
+    requireDefined(entry, 'entry');
+    requireDefined(entry.state, 'entry.state');
     for (const message of entry.state.llmMessages) if (message.retainedPage) message.retainedPage.seen = true;
+    ensure(
+      entry.state.llmMessages.every(m => !m.retainedPage || m.retainedPage.seen === true),
+      'markConversationObserved must mark every retainedPage in llmMessages as seen',
+    );
   }
 
   /** Overflow recoveries allowed per task. One is enough when compaction can
@@ -7158,12 +7351,17 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
   }
 
   private async trimConversation(entry: TaskEntry, budget?: { soft: number; hard: number }): Promise<void> {
+    requireDefined(entry, 'entry');
+    requireDefined(entry.state, 'entry.state');
+    require(Array.isArray(entry.state.llmMessages), 'task.llmMessages must be an array');
     const task = entry.state;
     const { soft: softBudget, hard: hardBudget } = budget ?? {
       soft: Math.floor(AgentAbject.MAX_CONVERSATION_CHARS * (SOFT_BUDGET_FRACTION / HARD_BUDGET_FRACTION)),
       hard: AgentAbject.MAX_CONVERSATION_CHARS,
     };
+    require(softBudget > 0 && hardBudget >= softBudget, 'trimConversation requires 0 < softBudget <= hardBudget');
     const maxMsgs = entry.config.maxConversationMessages;
+    require(maxMsgs >= 1, 'maxConversationMessages must be positive');
     // pinnedMessageCount was written when the prompt was one system message,
     // so it counts that message plus the opening turns. Splitting the prompt
     // in two would otherwise silently cost one pinned turn: re-express it as
@@ -7172,22 +7370,45 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
     const pinnedTurns = Math.max(0, entry.config.pinnedMessageCount - 1);
     const pinnedCount = systemCount + pinnedTurns;
 
-    // Pages have already reached the model before entering this older window.
-    // Keep decisions and predictions, and only replace bodies still retrievable
-    // from their runtime-owned payloads. This avoids repeatedly summarizing diffs.
-    for (let i = pinnedCount; i < task.llmMessages.length - AgentAbject.KEEP_RECENT_MESSAGES; i++) {
-      const message = task.llmMessages[i];
-      if (message.retainedPage?.seen && (entry.payloads?.some(p => p.id === message.retainedPage!.payloadId) || entry.archivedPayloads?.[message.retainedPage.payloadId])) {
-        message.content = message.retainedPage.compact;
-        delete message.retainedPage;
-      }
-    }
-
+    requireNonNegative(pinnedCount, 'pinnedCount');
     // 1. Count cap — cheap, always apply first.
     if (task.llmMessages.length > maxMsgs) {
       const pinned = task.llmMessages.slice(0, pinnedCount);
       const recent = task.llmMessages.slice(-(maxMsgs - pinnedCount));
       task.llmMessages = [...pinned, ...recent];
+      if (maxMsgs >= pinnedCount) {
+        ensure(task.llmMessages.length <= maxMsgs, 'count cap must enforce maxConversationMessages');
+      }
+    }
+
+    const tailStart = this.protectedTailStart(task.llmMessages, pinnedCount);
+    const canRecoverPage = (payloadId: string): boolean =>
+      Boolean(entry.payloads?.some(p => p.id === payloadId) || entry.archivedPayloads?.[payloadId]);
+
+    // 1b. Supersede exact duplicate range re-reads: when a newer message holds
+    //     the exact same file/resource slice, collapse the older seen copy
+    //     immediately while leaving distinct slices intact in active context.
+    const latestRangeIndex = new Map<string, number>();
+    for (let i = pinnedCount; i < task.llmMessages.length; i++) {
+      const key = task.llmMessages[i].retainedPage?.rangeKey;
+      if (key) latestRangeIndex.set(key, i);
+    }
+    for (let i = pinnedCount; i < task.llmMessages.length; i++) {
+      const message = task.llmMessages[i];
+      const rp = message.retainedPage;
+      if (rp?.seen && rp.rangeKey && (latestRangeIndex.get(rp.rangeKey) ?? -1) > i && canRecoverPage(rp.payloadId)) {
+        message.content = rp.compact;
+        delete message.retainedPage;
+      }
+    }
+    for (let i = pinnedCount; i < task.llmMessages.length; i++) {
+      const rp = task.llmMessages[i].retainedPage;
+      if (rp?.seen && rp.rangeKey && canRecoverPage(rp.payloadId)) {
+        ensure(
+          latestRangeIndex.get(rp.rangeKey) === i,
+          'duplicate seen retainedPage with recoverable payload must be superseded by its latest rangeKey occurrence',
+        );
+      }
     }
 
     // Size against the budget from the provider's own count where one is
@@ -7196,12 +7417,35 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
     // much of the window this conversation actually occupies.
     const measure = () => anchoredConversationChars(task.llmMessages, entry.contextAnchor, CHARS_PER_TOKEN);
 
-    // 2. Soft threshold — cheap deterministic elision, no LLM call. Bulky
-    //    action results in the middle region become stubs that say how much
-    //    was removed and how to get it back. Doing this first is what keeps
-    //    the expensive summarizer from running at all in most conversations:
-    //    elision reclaims the same bytes for nothing, and a stub the agent
-    //    can reverse loses less than a summary it cannot.
+    // 2a. Budget-gated FIFO collapse of seen retained pages: keep distinct
+    //     file/output slices verbatim while under softBudget so multi-slice
+    //     work does not evict earlier slices after one turn; when over budget,
+    //     collapse the oldest seen pages first just until back under budget.
+    if (measure().chars > softBudget) {
+      for (let i = pinnedCount; i < tailStart && measure().chars > softBudget; i++) {
+        const message = task.llmMessages[i];
+        if (message.retainedPage?.seen && canRecoverPage(message.retainedPage.payloadId)) {
+          message.content = message.retainedPage.compact;
+          delete message.retainedPage;
+        }
+      }
+      if (measure().chars > softBudget) {
+        for (let i = pinnedCount; i < tailStart; i++) {
+          const rp = task.llmMessages[i].retainedPage;
+          ensure(
+            !(rp?.seen && canRecoverPage(rp.payloadId)),
+            'when still over softBudget after FIFO collapse, no recoverable seen retainedPage may remain before protectedTailStart',
+          );
+        }
+      }
+    }
+
+    // 2b. Soft threshold — cheap deterministic elision, no LLM call. Bulky
+    //     action results in the middle region become stubs that say how much
+    //     was removed and how to get it back. Doing this first is what keeps
+    //     the expensive summarizer from running at all in most conversations:
+    //     elision reclaims the same bytes for nothing, and a stub the agent
+    //     can reverse loses less than a summary it cannot.
     const before = measure();
     if (before.chars > softBudget) {
       log.info(`trimConversation: ${before.chars} budget chars (${before.basis}; raw ${conversationTextChars(task.llmMessages)}) over soft ${softBudget} — eliding`);
@@ -7279,9 +7523,85 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
    * carrying a retainedPage are left to the runtime-owned collapse above,
    * which has a better replacement than a generic stub.
    */
+  /**
+   * Canonical key identifying a deterministic read slice so an exact duplicate
+   * re-read can supersede its stale earlier copy without evicting distinct slices.
+   */
+  private pageRangeKey(action: AgentAction | undefined, resultData?: unknown): string | undefined {
+    if (!action) return undefined;
+    const data = resultData && typeof resultData === 'object' ? resultData as Record<string, unknown> : undefined;
+    if (action.action === 'read') {
+      const filePath = (typeof data?.path === 'string' && data.path.trim())
+        || (typeof action.path === 'string' && action.path.trim())
+        || '';
+      if (!filePath) return undefined;
+      const offset = typeof data?.offset === 'number' ? data.offset : (typeof action.offset === 'number' ? action.offset : 1);
+      const limit = typeof data?.lines === 'number' ? data.lines : (typeof action.limit === 'number' ? action.limit : null);
+      const key = JSON.stringify(['read', filePath, offset, limit]);
+      ensure(key.length > 0, 'pageRangeKey must return a non-empty canonical key');
+      return key;
+    }
+    if (action.action === 'read_output' && typeof action.id === 'string') {
+      const key = JSON.stringify(['read_output', action.id, action.offset ?? 0, action.length ?? null]);
+      ensure(key.length > 0, 'pageRangeKey must return a non-empty canonical key');
+      return key;
+    }
+    if (action.action === 'read_chunk' && typeof action.id === 'string') {
+      const key = JSON.stringify(['read_chunk', action.id, action.offset ?? 0, action.length ?? null, action.grep ?? null, Boolean(action.outline)]);
+      ensure(key.length > 0, 'pageRangeKey must return a non-empty canonical key');
+      return key;
+    }
+    return undefined;
+  }
+
+  /**
+   * Start index of the protected recent tail that trim/elision will not collapse.
+   * Keeps at least KEEP_RECENT_MESSAGES, and when that boundary splits a batch of
+   * consecutive non-assistant messages from a single assistant turn, extends back
+   * to include the whole batch so sibling batched reads survive together.
+   */
+  private protectedTailStart(messages: AgentMessage[], pinnedCount: number): number {
+    requireDefined(messages, 'messages');
+    requireNonNegative(pinnedCount, 'pinnedCount');
+    require(pinnedCount <= messages.length, 'pinnedCount must not exceed messages.length');
+    const baselineStart = Math.max(pinnedCount, messages.length - AgentAbject.KEEP_RECENT_MESSAGES);
+    let start = baselineStart;
+    if (start > pinnedCount && messages[start]?.role !== 'assistant') {
+      let cursor = start;
+      while (cursor > pinnedCount && messages[cursor - 1]?.role !== 'assistant') {
+        cursor--;
+      }
+      if (cursor > pinnedCount && messages[cursor - 1]?.role === 'assistant') {
+        start = cursor;
+      }
+    }
+    ensure(
+      start >= pinnedCount && start <= baselineStart,
+      'protectedTailStart must lie within [pinnedCount, max(pinnedCount, len - KEEP_RECENT_MESSAGES)]',
+    );
+    ensure(
+      start === pinnedCount
+        || messages[start]?.role === 'assistant'
+        || messages[start - 1]?.role === 'assistant'
+        || !messages.slice(pinnedCount, start).some(m => m.role === 'assistant'),
+      'protectedTailStart must not split a trailing batch of non-assistant messages',
+    );
+    return start;
+  }
+
   private elideMiddleObservations(entry: TaskEntry, pinnedCount: number): void {
+    requireDefined(entry, 'entry');
     const messages = entry.state.llmMessages;
-    const middleEnd = messages.length - AgentAbject.KEEP_RECENT_MESSAGES;
+    requireNonNegative(pinnedCount, 'pinnedCount');
+    require(pinnedCount <= messages.length, 'pinnedCount must not exceed llmMessages.length');
+    const middleEnd = this.protectedTailStart(messages, pinnedCount);
+    const liveIds = entry.payloads?.map(p => p.id) ?? [];
+    const archivedIds = entry.archivedPayloads ? Object.keys(entry.archivedPayloads) : [];
+    const candidateIds = [...new Set([...liveIds, ...archivedIds])].sort((a, b) => b.length - a.length);
+    ensure(
+      archivedIds.every(id => candidateIds.includes(id)),
+      'elideMiddleObservations must consider archived payload ids for recovery hints',
+    );
     for (let i = pinnedCount; i < middleEnd; i++) {
       const message = messages[i];
       if (message.retainedPage || message.elided) continue;
@@ -7293,13 +7613,26 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
       // reconstruct.
       if (!text.startsWith('[Action Result]')) continue;
 
-      const payloadId = entry.payloads?.find(p => text.includes(p.id))?.id;
+      const payloadId = candidateIds.find(id => {
+        const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`(?<![A-Za-z0-9_-])${escaped}(?![A-Za-z0-9_-])`).test(text);
+      });
       const lines = text.split('\n').length;
       const recovery = payloadId
         ? `Use {"action":"read_chunk","id":"${payloadId}"} for the full output.`
         : 'Re-run the action if you need it again.';
       message.content = `[Action result elided: ${lines} lines / ${text.length} chars. ${recovery}]\n${text.slice(0, AgentAbject.ELISION_KEEP_CHARS)}`;
       message.elided = true;
+      ensure(
+        !message.retainedPage && message.elided === true,
+        'elided message must be marked elided and must not be a retainedPage',
+      );
+      if (payloadId) {
+        ensure(
+          typeof message.content === 'string' && message.content.includes(`"id":"${payloadId}"`),
+          'elided message referencing a known payload must include its read_chunk recovery hint',
+        );
+      }
     }
   }
 
@@ -7970,6 +8303,63 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
           ...this.goalProgressTags(entry),
         }));
       } catch { /* bus may be gone */ }
+    }
+  }
+
+  private checkTaskEntryInvariants(entry: TaskEntry): void {
+    if (entry.payloadSeq !== undefined) {
+      invariant(entry.payloadSeq >= 0, 'TaskEntry.payloadSeq must be non-negative');
+    }
+    if (entry.payloads) {
+      for (const payload of entry.payloads) {
+        invariant(
+          payload.id.length > 0 && typeof payload.text === 'string',
+          'StoredPayload must have a non-empty id and string text',
+        );
+      }
+    }
+    if (entry.archivedPayloads) {
+      for (const [id, ref] of Object.entries(entry.archivedPayloads)) {
+        invariant(
+          id.length > 0 && ref.sessionId.length > 0 && ref.chars >= 0,
+          'ArchivedPayloadRef must have a non-empty id, sessionId, and non-negative chars',
+        );
+      }
+    }
+    const state = entry.state;
+    if (!state) return;
+    if (state.fileReadHistory) {
+      for (const ranges of Object.values(state.fileReadHistory)) {
+        invariant(ranges.length <= 24, 'fileReadHistory per-file range list must not exceed 24 entries');
+        for (const r of ranges) {
+          invariant(
+            r.start >= 1 && r.end >= r.start && r.count >= 1,
+            'fileReadHistory range must satisfy 1 <= start <= end and count >= 1',
+          );
+        }
+      }
+    }
+    if (state.llmMessages !== undefined) {
+      invariant(Array.isArray(state.llmMessages), 'TaskEntry.state.llmMessages must be an array when defined');
+      for (const msg of state.llmMessages) {
+        if (msg.retainedPage) {
+          invariant(msg.retainedPage.payloadId.length > 0, 'retainedPage must reference a non-empty payloadId');
+          invariant(
+            msg.retainedPage.compact.includes(`read_chunk id=${msg.retainedPage.payloadId}`),
+            'retainedPage compact stub must preserve read_chunk recovery hint',
+          );
+          if (msg.retainedPage.rangeKey !== undefined) {
+            invariant(msg.retainedPage.rangeKey.length > 0, 'retainedPage rangeKey must be non-empty when present');
+          }
+        }
+      }
+    }
+  }
+
+  protected override checkInvariants(): void {
+    super.checkInvariants();
+    for (const entry of this.taskEntries.values()) {
+      this.checkTaskEntryInvariants(entry);
     }
   }
 }
