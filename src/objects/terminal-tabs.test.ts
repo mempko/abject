@@ -148,6 +148,7 @@ class Display extends Abject {
   widgets: Endpoint[] = [];
   destroyed: AbjectId[] = [];
   raised: AbjectId[] = [];
+  focusCalls: Array<{ windowId: AbjectId; widgetId?: AbjectId; parentChildId?: AbjectId }> = [];
   endpoints: Endpoint[] = [];
   displaySize = { width: 1400, height: 900 };
 
@@ -195,6 +196,14 @@ class Display extends Abject {
     this.on('getDisplayInfo', () => ({ ...this.displaySize }));
     this.on('createWindowAbject', async (msg: any) => {
       const w = await this.endpoint('Window');
+      w.on('focusChild', (fmsg: any) => {
+        this.focusCalls.push({
+          windowId: w.id,
+          widgetId: fmsg.payload?.widgetId,
+          parentChildId: fmsg.payload?.parentChildId,
+        });
+        return true;
+      });
       this.windows.push(w.id);
       const payload = (msg.payload ?? {}) as WindowSpecRecord;
       this.windowSpecs.set(w.id, payload);
@@ -283,6 +292,10 @@ class Display extends Abject {
   canvasFor(windowId: AbjectId): Endpoint | undefined {
     return this.canvases.get(windowId);
   }
+
+  rootLayoutFor(windowId: AbjectId): Endpoint | undefined {
+    return this.rootLayouts.get(windowId);
+  }
 }
 
 /** Stands in for the Terminal capability: starts a session without asking, and supervises it. */
@@ -333,11 +346,45 @@ class Consent extends Abject {
 }
 
 /** The window, with its two collaborators replaced by the fixtures above. */
+/** Stands in for the Clipboard capability: returns a raw string from read, matching src/objects/capabilities/clipboard.ts. */
+class FakeClipboard extends Abject {
+  text = '';
+  writes: string[] = [];
+  reads = 0;
+
+  constructor() {
+    super({ manifest: { name: 'Clipboard', version: '1', description: 'Clipboard fixture',
+      interface: { id: 'fixture:clipboard' as InterfaceId, name: 'Clipboard', description: 'fixture', methods: [] } } });
+  }
+
+  public override on(method: string, fn: MessageHandlerFn): void { super.on(method, fn); }
+
+  async wire(bus: MessageBus): Promise<this> {
+    await this.init(bus, undefined);
+    this.on('read', () => {
+      this.reads += 1;
+      return this.text;
+    });
+    this.on('write', (msg: any) => {
+      const next = typeof msg.payload?.text === 'string' ? msg.payload.text : '';
+      this.text = next;
+      this.writes.push(next);
+      return true;
+    });
+    return this;
+  }
+}
+
 class Harness extends TerminalView {
-  constructor(private display: Display, private consent: Consent) { super(); }
+  constructor(
+    private display: Display,
+    private consent: Consent,
+    private clipboard?: FakeClipboard,
+  ) { super(); }
   protected override async discoverDep(name: string): Promise<AbjectId | null> {
     if (name === 'WidgetManager') return this.display.id;
     if (name === 'Terminal') return this.consent.id;
+    if (name === 'Clipboard') return this.clipboard?.id ?? null;
     return null;
   }
 }
@@ -803,6 +850,144 @@ test('UI layout verification: strip controls, cascaded window bounds, and no hor
     const freshRect = display.windowSpecs.get(freshId)!.rect!;
     assert.equal(freshRect.x, baseX, 'cascade index resets after all windows close');
     assert.equal(freshRect.y, baseY, 'cascade index resets after all windows close');
+  } finally {
+    await view.hide();
+  }
+});
+
+test('cross-tab copy and paste works through raw-string Clipboard and onPaste fallback', async () => {
+  const bus = new MessageBus();
+  const display = await new Display().wire(bus);
+  const consent = await new Consent().wire(bus);
+  const clipboard = await new FakeClipboard().wire(bus);
+  const view = new Harness(display, consent, clipboard);
+  await view.init(bus, undefined);
+
+  try {
+    assert.equal(await view.show(), true, 'terminal window opens');
+    const state1 = (await view.getState()) as any;
+    const winId = state1.windowId as AbjectId;
+    const tab1Id = state1.activeTabId as string;
+    const session1 = state1.sessionId as AbjectId;
+    const canvas = display.canvasFor(winId)!;
+    assert.ok(canvas, 'window has a canvas');
+
+    const opened = (await view.newTab(undefined, 'target', winId)) as any;
+    assert.equal(opened.success, true, 'second tab opens');
+    const tab2Id = opened.tabId as string;
+    const session2 = ((await view.getState(winId)) as any).sessionId as AbjectId;
+
+    // Switch back to tab 1 and paint a clean token on row 0.
+    display.buttonInWindow(winId, 'Terminal 1')!.fire('click');
+    await until(async () => (((await view.getState(winId)) as any).activeTabId === tab1Id ? true : undefined), 'tab 1 to become active');
+
+    await consent.writeTo(session1, "printf '\\033[2J\\033[HCOPY-TOKEN-%s\\n' 77\n");
+    await until(async () => {
+      const last = canvas.draws[canvas.draws.length - 1];
+      return last && JSON.stringify(last).includes('COPY-TOKEN-77') ? true : undefined;
+    }, 'canvas to draw COPY-TOKEN-77 on tab 1');
+
+    // Drag-select cols 0..12 on row 0 (inclusive of final '7') and copy with Ctrl+Shift+C.
+    await canvas.call(view.id, 'input', { type: 'mousedown', x: 2, y: 4, button: 0, modifiers: {} });
+    await canvas.call(view.id, 'input', { type: 'mousemove', x: 12 * 8.4 + 2, y: 4, button: 0, modifiers: {} });
+    await canvas.call(view.id, 'input', { type: 'mouseup', x: 12 * 8.4 + 2, y: 4, button: 0, modifiers: {} });
+    await canvas.call(view.id, 'input', { type: 'keydown', key: 'C', code: 'KeyC', modifiers: { ctrl: true, shift: true } });
+    assert.equal(clipboard.text, 'COPY-TOKEN-77', 'Ctrl+Shift+C copies the full inclusive selection to Clipboard');
+
+    // Switch to tab 2 and paste with Ctrl+Shift+V (reads raw string from Clipboard).
+    display.buttonInWindow(winId, 'target')!.fire('click');
+    await until(async () => (((await view.getState(winId)) as any).activeTabId === tab2Id ? true : undefined), 'tab 2 to become active');
+
+    const readsBeforeCtrlV = clipboard.reads;
+    await consent.writeTo(session2, "printf 'GOT-%s\\n' ");
+    await canvas.call(view.id, 'input', { type: 'keydown', key: 'V', code: 'KeyV', modifiers: { ctrl: true, shift: true } });
+    await until(async () => (clipboard.reads === readsBeforeCtrlV + 1 ? true : undefined), 'Ctrl+Shift+V to read from Clipboard');
+    await until(
+      async () => ((await consent.screenText(session2)).replace(/\n/g, '').includes('COPY-TOKEN-77') ? true : undefined),
+      'tab 2 to echo pasted token via Ctrl+Shift+V',
+    );
+    await canvas.call(view.id, 'input', { type: 'keydown', key: 'Enter', code: 'Enter', modifiers: {} });
+    await until(async () => ((await consent.screenText(session2)).includes('GOT-COPY-TOKEN-77') ? true : undefined), 'tab 2 shell to receive pasted token via Ctrl+Shift+V');
+
+    // Paste event without pasteText falls back to Clipboard.read (raw string).
+    clipboard.text = 'FALLBACK-PASTE-88';
+    const readsBeforeFallback = clipboard.reads;
+    await consent.writeTo(session2, "printf 'FB-%s\\n' ");
+    await canvas.call(view.id, 'input', { type: 'paste' });
+    await until(async () => (clipboard.reads === readsBeforeFallback + 1 ? true : undefined), 'onPaste without pasteText to read from Clipboard');
+    await until(
+      async () => ((await consent.screenText(session2)).replace(/\n/g, '').includes('FALLBACK-PASTE-88') ? true : undefined),
+      'tab 2 to echo pasted token via onPaste fallback',
+    );
+    await canvas.call(view.id, 'input', { type: 'keydown', key: 'Enter', code: 'Enter', modifiers: {} });
+    await until(async () => ((await consent.screenText(session2)).includes('FB-FALLBACK-PASTE-88') ? true : undefined), 'tab 2 shell to receive pasted token via onPaste fallback');
+
+    const tab1Screen = await consent.screenText(session1);
+    assert.ok(!tab1Screen.includes('GOT-COPY-TOKEN-77'), 'tab 1 never receives Ctrl+Shift+V paste meant for tab 2');
+    assert.ok(!tab1Screen.includes('FB-FALLBACK-PASTE-88'), 'tab 1 never receives onPaste fallback meant for tab 2');
+  } finally {
+    await view.hide();
+  }
+});
+
+test('tab switch, active-tab click, and rename-row close refocus the terminal canvas', async () => {
+  const bus = new MessageBus();
+  const display = await new Display().wire(bus);
+  const consent = await new Consent().wire(bus);
+  const clipboard = await new FakeClipboard().wire(bus);
+  const view = new Harness(display, consent, clipboard);
+  await view.init(bus, undefined);
+
+  try {
+    assert.equal(await view.show(), true, 'terminal window opens');
+    const state = (await view.getState()) as any;
+    const winId = state.windowId as AbjectId;
+    const tab1Id = state.activeTabId as string;
+    const canvas = display.canvasFor(winId)!;
+    const rootLayout = display.rootLayoutFor(winId)!;
+    assert.ok(canvas && rootLayout, 'window has canvas and root layout');
+
+    const canvasFocusCount = () => display.focusCalls.filter(
+      c => c.windowId === winId && c.widgetId === canvas.id && c.parentChildId === rootLayout.id,
+    ).length;
+
+    assert.ok(canvasFocusCount() >= 1, 'show() focuses the terminal canvas');
+
+    const opened = (await view.newTab(undefined, 'second', winId)) as any;
+    assert.equal(opened.success, true, 'second tab opens');
+
+    // Switching tabs via strip button refocuses the canvas.
+    const beforeSwitch = canvasFocusCount();
+    display.buttonInWindow(winId, 'Terminal 1')!.fire('click');
+    await until(async () => (
+      ((await view.getState(winId)) as any).activeTabId === tab1Id && canvasFocusCount() > beforeSwitch
+        ? true : undefined
+    ), 'canvas to refocus on tab switch');
+
+    // Clicking the already-active tab also refocuses the canvas.
+    const beforeActiveClick = canvasFocusCount();
+    display.buttonInWindow(winId, 'Terminal 1')!.fire('click');
+    await until(async () => (canvasFocusCount() > beforeActiveClick ? true : undefined), 'canvas to refocus on already-active tab click');
+
+    // Closing the rename row via Save refocuses the canvas.
+    const renameRow = display.renameRowFor(winId)!;
+    display.buttonInWindow(winId, 'Rename')!.fire('click');
+    await until(async () => (renameRow.fields.visible === true ? true : undefined), 'rename row to open');
+    const beforeSave = canvasFocusCount();
+    display.inputInWindow(winId)!.value = 'renamed';
+    display.buttonInWindow(winId, 'Save')!.fire('click');
+    await until(async () => (
+      renameRow.fields.visible === false && canvasFocusCount() > beforeSave ? true : undefined
+    ), 'canvas to refocus after saving rename');
+
+    // Closing the rename row via Cancel also refocuses the canvas.
+    display.buttonInWindow(winId, 'Rename')!.fire('click');
+    await until(async () => (renameRow.fields.visible === true ? true : undefined), 'rename row to reopen');
+    const beforeCancel = canvasFocusCount();
+    display.buttonInWindow(winId, 'Cancel')!.fire('click');
+    await until(async () => (
+      renameRow.fields.visible === false && canvasFocusCount() > beforeCancel ? true : undefined
+    ), 'canvas to refocus after cancelling rename');
   } finally {
     await view.hide();
   }

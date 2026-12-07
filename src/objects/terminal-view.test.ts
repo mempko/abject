@@ -20,6 +20,8 @@ import {
   composeTerminalFrame,
   encodeKey,
   encodeMouse,
+  extractSelectionText,
+  normalizeSelection,
   scanMouseMode,
   type TerminalScreen,
   type FrameOptions,
@@ -212,6 +214,82 @@ test('a selection is painted under the glyphs and reads back as text', () => {
   const selectionIdx = frame.indexOf(selectionRect);
   const firstTextIdx = frame.findIndex(c => c.type === 'text');
   assert.ok(selectionIdx < firstTextIdx, 'the selection is under the glyphs');
+  assert.equal(
+    extractSelectionText(screen, { fromCol: 1, fromRow: 0, toCol: 3, toRow: 0 }),
+    'ell',
+    'inclusive same-row LTR extraction keeps the final highlighted column',
+  );
+});
+
+test('selection normalization, RTL highlighting, and inclusive multi-row extraction', () => {
+  assert.deepEqual(
+    normalizeSelection({ fromCol: 3, fromRow: 0, toCol: 1, toRow: 0 }),
+    { topRow: 0, bottomRow: 0, topCol: 1, bottomCol: 3 },
+    'same-row RTL drag normalizes left-to-right',
+  );
+  assert.deepEqual(
+    normalizeSelection({ fromCol: 2, fromRow: 1, toCol: 4, toRow: 0 }),
+    { topRow: 0, bottomRow: 1, topCol: 4, bottomCol: 2 },
+    'bottom-to-top drag swaps both row and column endpoints',
+  );
+
+  const screen: TerminalScreen = {
+    sessionId: 's' as AbjectId,
+    seq: 1,
+    ready: true,
+    cols: 10,
+    rows: 3,
+    screen: [
+      { wrapped: false, cells: [...'hello'].map(ch => ({ text: ch, width: 1 as const })) },
+      { wrapped: false, cells: [...'world'].map(ch => ({ text: ch, width: 1 as const })) },
+      {
+        wrapped: false,
+        cells: [
+          { text: '\u4f60', width: 2 as const },
+          { text: '\u597d', width: 2 as const },
+          { text: 'a', width: 1 as const },
+          { text: 'b', width: 1 as const },
+        ],
+      },
+    ],
+    cursor: { x: 0, y: 2, visible: true },
+  };
+
+  const rtlFrame = composeTerminalFrame(screen, {
+    ...FRAME_OPTS,
+    selection: { fromCol: 3, fromRow: 0, toCol: 1, toRow: 0 },
+    selectionColor: 'rgba(120,160,255,0.30)',
+  });
+  const rtlRect = rtlFrame.find(c => c.type === 'rect' && c.params.fill === 'rgba(120,160,255,0.30)');
+  assert.ok(rtlRect, 'same-row RTL selection paints a highlight rect');
+  assert.equal(rtlRect.params.x, 1 * FRAME_OPTS.cellW, 'RTL highlight starts at the left column');
+  assert.equal(rtlRect.params.width, 3 * FRAME_OPTS.cellW, 'RTL highlight spans all three columns');
+
+  assert.equal(
+    extractSelectionText(screen, { fromCol: 3, fromRow: 0, toCol: 1, toRow: 0 }),
+    'ell',
+    'same-row RTL extraction matches LTR inclusive bounds',
+  );
+  assert.equal(
+    extractSelectionText(screen, { fromCol: 0, fromRow: 0, toCol: 0, toRow: 0 }),
+    'h',
+    'single-cell selection extracts that cell',
+  );
+  assert.equal(
+    extractSelectionText(screen, { fromCol: 2, fromRow: 0, toCol: 2, toRow: 1 }),
+    'llo\nwor',
+    'multi-row selection includes the final highlighted cell on the last row',
+  );
+  assert.equal(
+    extractSelectionText(screen, { fromCol: 2, fromRow: 1, toCol: 2, toRow: 0 }),
+    'llo\nwor',
+    'bottom-to-top multi-row selection extracts the same inclusive text',
+  );
+  assert.equal(
+    extractSelectionText(screen, { fromCol: 0, fromRow: 2, toCol: 4, toRow: 2 }),
+    '\u4f60\u597da',
+    'wide-cell selection advances columns by cell width',
+  );
 });
 
 test('keys encode to the bytes a terminal program expects', () => {

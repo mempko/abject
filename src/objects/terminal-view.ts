@@ -178,6 +178,60 @@ function cellAt(cells: readonly TerminalCell[], col: number): TerminalCell | und
 /**
  * Compose one complete frame: a clear, then the styled cells, then the cursor.
  *
+ * Selection endpoints as dragged on the terminal grid (inclusive of both ends).
+ */
+export interface SelectionSpan {
+  fromCol: number;
+  fromRow: number;
+  toCol: number;
+  toRow: number;
+}
+
+export interface NormalizedSelection {
+  topRow: number;
+  bottomRow: number;
+  topCol: number;
+  bottomCol: number;
+}
+
+/** Order a drag selection top-to-bottom and left-to-right (including same-row RTL drags). */
+export function normalizeSelection(sel: SelectionSpan): NormalizedSelection {
+  const forward = sel.fromRow < sel.toRow || (sel.fromRow === sel.toRow && sel.fromCol <= sel.toCol);
+  return {
+    topRow: forward ? sel.fromRow : sel.toRow,
+    bottomRow: forward ? sel.toRow : sel.fromRow,
+    topCol: forward ? sel.fromCol : sel.toCol,
+    bottomCol: forward ? sel.toCol : sel.fromCol,
+  };
+}
+
+/** Extract the inclusive text covered by a drag selection from a terminal screen. */
+export function extractSelectionText(
+  screen: TerminalScreen | undefined,
+  sel: SelectionSpan | undefined,
+): string {
+  if (!screen || !sel) return '';
+
+  const { topRow, bottomRow, topCol, bottomCol } = normalizeSelection(sel);
+
+  const lines: string[] = [];
+  for (let r = topRow; r <= bottomRow && r < screen.screen.length; r += 1) {
+    const cells = screen.screen[r]?.cells ?? [];
+    const startCol = r === topRow ? topCol : 0;
+    const endCol = r === bottomRow ? bottomCol : Math.max(0, screen.cols - 1);
+    let line = '';
+    let col = 0;
+    for (const cell of cells) {
+      if (col > endCol) break;
+      if (col + cell.width - 1 >= startCol && !cell.hidden) line += cell.text;
+      col += cell.width;
+    }
+    lines.push(line);
+  }
+  return lines.join('\n').replace(/\s+$/, '');
+}
+
+/**
  * This is the whole painter, kept pure so it can be exercised against real
  * libghostty cells without a desktop. Every repaint starts from a clear, so a
  * redraw replaces the previous frame instead of painting on top of it - which
@@ -228,11 +282,11 @@ export function composeTerminalFrame(screen: TerminalScreen | undefined, opts: F
     // The selection sits above the backgrounds and below the glyphs.
     const sel = opts.selection;
     if (sel) {
-      const top = Math.min(sel.fromRow, sel.toRow);
-      const bottom = Math.max(sel.fromRow, sel.toRow);
-      if (r >= top && r <= bottom) {
-        const startCol = r === top ? (sel.fromRow <= sel.toRow ? sel.fromCol : sel.toCol) : 0;
-        const endCol = r === bottom ? (sel.fromRow <= sel.toRow ? sel.toCol : sel.fromCol) : (screen.cols ?? col);
+      const norm = normalizeSelection(sel);
+      if (r >= norm.topRow && r <= norm.bottomRow) {
+        const lastCol = Math.max(0, (screen.cols ?? col) - 1);
+        const startCol = r === norm.topRow ? norm.topCol : 0;
+        const endCol = r === norm.bottomRow ? norm.bottomCol : lastCol;
         // The end column is part of the selection, so the span is inclusive.
         const width = Math.max(1, endCol - startCol + 1) * cellW;
         commands.push({
@@ -846,6 +900,7 @@ export class TerminalView extends Abject {
           await this.request(request(this.id, this.widgetManagerId, 'raiseWindow', { windowId: target.windowId }));
         } catch { /* display may not implement raiseWindow */ }
       }
+      if (target) await this.focusCanvas(target);
       return true;
     }
     await this.openWindow(cwd);
@@ -1293,6 +1348,7 @@ export class TerminalView extends Abject {
     await this.refreshStripLabels(win);
     win.revisions.delete(tab.sessionId);
     await this.refreshFrame(win, true);
+    await this.focusCanvas(win);
     this.changed('activeTab', { windowId: win.windowId, tabId: tab.id, sessionId: tab.sessionId });
   }
 
@@ -1405,6 +1461,23 @@ export class TerminalView extends Abject {
 
   private async closeRenameRow(win: TerminalWindowState): Promise<void> {
     await this.setRenameRowShown(win, false);
+    await this.focusCanvas(win);
+  }
+
+  /**
+   * Return window keyboard and paste focus to the terminal canvas so typing
+   * and paste immediately reach the active tab without an extra canvas click.
+   */
+  private async focusCanvas(win: TerminalWindowState): Promise<void> {
+    if (!win.canvasId) return;
+    try {
+      await this.request(request(this.id, win.windowId, 'focusChild', {
+        widgetId: win.canvasId,
+        parentChildId: win.rootLayoutId,
+      }));
+    } catch {
+      /* display fixture may not implement focusChild */
+    }
   }
 
   /**
@@ -1459,7 +1532,11 @@ export class TerminalView extends Abject {
     if (aspect === 'submit') { if (fromId === win.renameInputId) await this.commitRename(win); return; }
     if (aspect !== 'click') return;
 
-    if (fromId === win.newTabBtnId) { await this.newTab(win.shellCwd, undefined, win.windowId); return; }
+    if (fromId === win.newTabBtnId) {
+      const opened = await this.newTab(win.shellCwd, undefined, win.windowId);
+      if (!opened.success) await this.focusCanvas(win);
+      return;
+    }
     if (fromId === win.newWindowBtnId) { await this.newWindow(win.shellCwd); return; }
     if (fromId === win.renameBtnId) { await this.openRenameRow(win); return; }
     if (fromId === win.renameSaveBtnId) { await this.commitRename(win); return; }
@@ -1467,11 +1544,17 @@ export class TerminalView extends Abject {
 
     const where = this.tabForWidget(win, fromId);
     if (where.kind === 'tab' && where.tabId) {
-      if (where.tabId === win.tabs.activeId) return;
+      if (where.tabId === win.tabs.activeId) {
+        await this.focusCanvas(win);
+        return;
+      }
       await this.selectTab(where.tabId, win.windowId);
       return;
     }
-    if (where.kind === 'close' && where.tabId) { await this.closeTab(where.tabId, win.windowId); }
+    if (where.kind === 'close' && where.tabId) {
+      await this.closeTab(where.tabId, win.windowId);
+      if (this.windowsMap.has(win.windowId)) await this.focusCanvas(win);
+    }
   }
 
   // ── Frame feed ──
@@ -1643,8 +1726,11 @@ export class TerminalView extends Abject {
     if (!this.clipboardId) this.clipboardId = await this.discoverDep('Clipboard') ?? undefined;
     if (!this.clipboardId) { log.warn('no Clipboard capability to paste from'); return; }
     try {
-      const reply = await this.request<{ text?: string }>(request(this.id, this.clipboardId, 'read', {}));
-      if (typeof reply.text === 'string' && reply.text.length > 0) await this.pasteText(win, reply.text);
+      const reply = await this.request<string | { text?: string }>(request(this.id, this.clipboardId, 'read', {}));
+      const text = typeof reply === 'string'
+        ? reply
+        : (reply && typeof reply === 'object' && typeof reply.text === 'string' ? reply.text : '');
+      if (text.length > 0) await this.pasteText(win, text);
     } catch (err) {
       log.info('clipboard read was not granted', err);
     }
@@ -1663,30 +1749,7 @@ export class TerminalView extends Abject {
   private selectionText(win: TerminalWindowState): string {
     const tab = activeTab(win.tabs);
     const screen = tab ? win.screens.get(tab.sessionId) : undefined;
-    const sel = win.selection;
-    if (!screen || !sel) return '';
-
-    const forward = sel.fromRow < sel.toRow || (sel.fromRow === sel.toRow && sel.fromCol <= sel.toCol);
-    const top = forward ? sel.fromRow : sel.toRow;
-    const bottom = forward ? sel.toRow : sel.fromRow;
-    const topCol = forward ? sel.fromCol : sel.toCol;
-    const bottomCol = forward ? sel.toCol : sel.fromCol;
-
-    const lines: string[] = [];
-    for (let r = top; r <= bottom && r < screen.screen.length; r += 1) {
-      const cells = screen.screen[r]?.cells ?? [];
-      const startCol = r === top ? topCol : 0;
-      const endCol = r === bottom ? bottomCol : screen.cols;
-      let line = '';
-      let col = 0;
-      for (const cell of cells) {
-        if (col >= endCol) break;
-        if (col >= startCol && !cell.hidden) line += cell.text;
-        col += cell.width;
-      }
-      lines.push(line);
-    }
-    return lines.join('\n').replace(/\s+$/, '');
+    return extractSelectionText(screen, win.selection);
   }
 
   private async onMouse(win: TerminalWindowState, payload: InputPayload): Promise<void> {
