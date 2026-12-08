@@ -63,6 +63,7 @@ import { sessionSandboxDir } from './pty-session.js';
 import { trackChild, untrackChild } from '../runtime/child-processes.js';
 import type { PromptGuidance } from './execution-context.js';
 import { discoverModels, peekCachedModels } from './cli-model-discovery.js';
+import { resolveTier } from './tier-resolver.js';
 import {
   BaseLLMProvider,
   EmptyCompletionError,
@@ -74,6 +75,7 @@ import {
   LLMStreamChunk,
   ModelInfo,
   ModelTier,
+  TierRules,
   cliIsRetryable,
 } from './provider.js';
 
@@ -96,9 +98,15 @@ export function agyModelSupportsVision(id: string): boolean {
 }
 
 /**
- * Mirrors `agy models` (agy 1.3.4). IDs carry the reasoning effort suffix.
+ * The `agy models` catalogs seen so far, merged. IDs carry the reasoning
+ * effort suffix. The catalog differs by Google plan: the plan the Argon
+ * default was measured on lists Gemini 4 Argon and 3.8 Flash; a plan checked
+ * on agy 1.5.20 lists Gemini 4 Neon / Hydrogen / Carbon and neither of those.
+ * So no single plan lists every row. This list is what is offered until live
+ * discovery answers; tier routing then reads the live catalog
+ * (AGY_TIER_RULES, and withLiveModel at call time).
  * Older agy versions rejected bare names without a separate `--effort`, and
- * rejected `--effort` outright for pro/claude models; agy 1.3.4 accepts both
+ * rejected `--effort` outright for pro/claude models; agy 1.3.4+ accepts both
  * forms, but the suffixed ID alone is the one form every version accepts.
  *
  * Vision-capable models advertise `vision: true`: requests containing images
@@ -108,6 +116,17 @@ export function agyModelSupportsVision(id: string): boolean {
  */
 const AGY_MODELS = [
   { id: AUTO_MODEL,                 name: 'Auto (recommended)', vision: true },
+  { id: 'gemini-4-neon-xhigh',      name: 'Gemini 4 Neon (XHigh)', vision: true },
+  { id: 'gemini-4-neon-high',       name: 'Gemini 4 Neon (High)', vision: true },
+  { id: 'gemini-4-neon-medium',     name: 'Gemini 4 Neon (Medium)', vision: true },
+  { id: 'gemini-4-neon-low',        name: 'Gemini 4 Neon (Low)', vision: true },
+  { id: 'gemini-4-hydrogen-xhigh',  name: 'Gemini 4 Hydrogen (XHigh)', vision: true },
+  { id: 'gemini-4-hydrogen-high',   name: 'Gemini 4 Hydrogen (High)', vision: true },
+  { id: 'gemini-4-hydrogen-medium', name: 'Gemini 4 Hydrogen (Medium)', vision: true },
+  { id: 'gemini-4-hydrogen-low',    name: 'Gemini 4 Hydrogen (Low)', vision: true },
+  { id: 'gemini-4-carbon-high',     name: 'Gemini 4 Carbon (High)', vision: true },
+  { id: 'gemini-4-carbon-medium',   name: 'Gemini 4 Carbon (Medium)', vision: true },
+  { id: 'gemini-4-carbon-low',      name: 'Gemini 4 Carbon (Low)', vision: true },
   { id: 'gemini-4-argon-high',      name: 'Gemini 4 Argon (High)', vision: true },
   { id: 'gemini-4-argon-medium',    name: 'Gemini 4 Argon (Medium)', vision: true },
   { id: 'gemini-4-argon-low',       name: 'Gemini 4 Argon (Low)', vision: true },
@@ -181,22 +200,52 @@ function shouldOmitModelFlag(model: string | undefined): boolean {
  * amplifier on hard prompts (LINC#571). Explicit suffixes bound thinking
  * per tier; AUTO_MODEL remains user-selectable in AGY_MODELS.
  *
- * code and smart share gemini-4-argon-high. Measured on agy 1.4.12 through
- * this provider with the antigravity-v2 guidance applied (10 runs each of a
- * small, an ~18 KB and an agent-loop prompt): Argon high answered all 30
- * with 3-17x fewer reasoning tokens than flash-high, p50 21 s against 74 s on
- * the 18 KB prompt and level on the others; neither returned an empty answer.
- * Flash keeps balanced and fast, whose medium and low efforts already bound
- * its thinking. Plan availability was checked on one Google plan only; the
- * opt-in tripwire test (AGY_LIVE=1, antigravity-cli.test.ts) fails when the
- * installed agy does not list a tier default.
+ * Every tier defaults to Gemini 4 Neon: gemini-4-neon-high for smart and
+ * code, -medium for balanced, -low for fast; Gemini 4 Hydrogen is next.
+ * Gemini 4 Argon is not a default and AGY_TIER_RULES never picks it; where a
+ * plan lists it, it stays user-selectable in AGY_MODELS, and a saved routing
+ * that names it is honoured. A pin is a guess until discovery answers: a
+ * call made with a pin the live catalog lacks is re-resolved from that
+ * catalog (withLiveModel), so a plan without Neon gets its own ladder pick,
+ * not a rejected id. The opt-in tripwire test (AGY_LIVE=1,
+ * antigravity-cli.test.ts) checks that every tier finds a model on the
+ * installed agy's plan.
  */
 export const AGY_TIER_MODELS: Record<ModelTier, AgyModelId> = {
-  smart: 'gemini-4-argon-high',
-  balanced: 'gemini-3.8-flash-medium',
-  fast: 'gemini-3.8-flash-low',
-  code: 'gemini-4-argon-high',
+  smart: 'gemini-4-neon-high',
+  balanced: 'gemini-4-neon-medium',
+  fast: 'gemini-4-neon-low',
+  code: 'gemini-4-neon-high',
 };
+
+/**
+ * Tier recommendations against the live `agy models` catalog: Gemini 4 Neon,
+ * then Hydrogen, then Carbon, then 3.8 Flash, then the newest Gemini line at
+ * that effort. Argon is excluded throughout, so a plan that lists Argon and
+ * 3.8 Flash but no Neon resolves to 3.8 Flash. The code tier rides smart's
+ * rules (tier-resolver).
+ */
+const AGY_NEVER_ROUTE = 'argon';
+const AGY_TIER_RULES: TierRules = {
+  tiers: {
+    smart: [
+      { aliases: ['gemini-4-neon-high', 'gemini-4-hydrogen-high', 'gemini-4-carbon-high', 'gemini-3.8-flash-high'] },
+      { family: '^gemini-\\d+(\\.\\d+)?-.*-high$', exclude: AGY_NEVER_ROUTE },
+    ],
+    balanced: [
+      { aliases: ['gemini-4-neon-medium', 'gemini-4-hydrogen-medium', 'gemini-4-carbon-medium', 'gemini-3.8-flash-medium'] },
+      { family: '^gemini-\\d+(\\.\\d+)?-.*-medium$', exclude: AGY_NEVER_ROUTE },
+    ],
+    fast: [
+      { aliases: ['gemini-4-neon-low', 'gemini-4-hydrogen-low', 'gemini-4-carbon-low', 'gemini-3.8-flash-low'] },
+      { family: '^gemini-\\d+(\\.\\d+)?-.*-low$', exclude: AGY_NEVER_ROUTE },
+    ],
+  },
+};
+
+/** Which tier each pin serves (code shares smart's), to re-resolve a pin the live catalog lacks. */
+const AGY_PIN_TIERS = new Map<string, ModelTier>();
+for (const tier of ['smart', 'balanced', 'fast'] as const) AGY_PIN_TIERS.set(AGY_TIER_MODELS[tier], tier);
 
 /**
  * Retry delay policy (LINC#571): an empty completion is the model
@@ -306,9 +355,35 @@ export class AntigravityCliProvider extends BaseLLMProvider {
    * direct Gemini provider) so a tier never silently rides "auto".
    */
   override resolveModel(options?: LLMCompletionOptions): string {
-    if (options?.model) return options.model;
-    if (options?.tier) return AGY_TIER_MODELS[options.tier];
+    if (options?.model) return this.liveModelFor(options.model);
+    if (options?.tier) return this.liveModelFor(AGY_TIER_MODELS[options.tier]);
     return AUTO_MODEL;
+  }
+
+  /**
+   * A tier pin that this account's live `agy models` does not list is
+   * re-resolved against that list through AGY_TIER_RULES, and when nothing
+   * there fits, agy picks (no --model). The catalog differs by Google plan,
+   * so a pin is a guess until discovery answers: sent as is to a plan without
+   * Neon, every call would fail. A person's own pick that equals a pin is
+   * treated the same way, since agy would reject it there too; any other
+   * model is left as asked. With no live list (discovery failed) the pin is
+   * sent unchanged. Synchronous, so the ledger (LLMObject reads
+   * resolveModel) records the model actually sent.
+   */
+  private liveModelFor(model: string): string {
+    const tier = AGY_PIN_TIERS.get(model);
+    if (!tier) return model;
+    const live = peekCachedModels(MODEL_DISCOVERY_KEY);
+    if (!live || live.some(m => m.id === model)) return model;
+    const resolved = resolveTier(this.describe(), live, tier);
+    return resolved.source === 'pinned' ? AUTO_MODEL : resolved.model;
+  }
+
+  /** Before a call that would send a pin, wait for live discovery (bounded, shared, cached) so liveModelFor can check it. */
+  private async awaitLiveCatalog(options?: LLMCompletionOptions): Promise<void> {
+    const asked = options?.model || (options?.tier ? AGY_TIER_MODELS[options.tier] : undefined);
+    if (asked && AGY_PIN_TIERS.has(asked) && !peekCachedModels(MODEL_DISCOVERY_KEY)) await this.listModels();
   }
 
   private buildAcpOptions(options?: LLMCompletionOptions) {
@@ -323,6 +398,7 @@ export class AntigravityCliProvider extends BaseLLMProvider {
   }
 
   async complete(messages: LLMMessage[], options?: LLMCompletionOptions): Promise<LLMCompletionResult> {
+    await this.awaitLiveCatalog(options);
     if (hasImages(messages)) {
       const acpOpts = this.buildAcpOptions(options);
       return this.withRetries(
@@ -378,6 +454,7 @@ export class AntigravityCliProvider extends BaseLLMProvider {
   }
 
   async *stream(messages: LLMMessage[], options?: LLMCompletionOptions): AsyncIterable<LLMStreamChunk> {
+    await this.awaitLiveCatalog(options);
     const useAcp = hasImages(messages);
     const acpOpts = useAcp ? this.buildAcpOptions(options) : undefined;
     const args = useAcp ? undefined : this.buildArgs(messages, options);
@@ -573,18 +650,18 @@ export class AntigravityCliProvider extends BaseLLMProvider {
       // built-in list.
       models: peekCachedModels(MODEL_DISCOVERY_KEY) ?? [...AGY_MODELS],
       defaultTierModels: AGY_TIER_MODELS,
-      // agy 1.3.4 lists only the 3.8 flash line, Gemini 4 Argon and the 5.5
+      tierRules: AGY_TIER_RULES,
+      // agy 1.3.4 listed only the 3.8 flash line, Gemini 4 Argon and the 5.5
       // Claude models. Migrate saved tier routing on every id this list ever
       // carried that agy no longer accepts: flash lines to 3.8 flash at the
       // same effort (unsuffixed ids to medium), the retired pro models to 3.8
       // flash at the same effort, the 4.6 Claude models to their 5.5
       // successors at high effort (both were thinking variants).
-      // The pro ids stay on flash although Gemini 4 Argon (High) is now the
-      // smart/code default: a migration rewrites a choice the user saved,
-      // silently, with nothing to fall back on if their plan lacks Argon,
-      // whereas a default is visible and changeable in Settings. Argon's
-      // availability was checked on one plan, and only its high effort was
-      // measured; the low and medium pro ids would land on unmeasured efforts.
+      // The pro ids stay on 3.8 flash rather than Neon: a migration rewrites
+      // a choice the user saved, silently, with nothing to fall back on if
+      // their plan lacks the target, whereas a default is visible and
+      // changeable in Settings. Plans without 3.8 flash (the Neon plans) are
+      // not covered: a migrated id is sent as saved there.
       modelMigrations: {
         'gemini-3.5-flash-high': 'gemini-3.8-flash-high',
         'gemini-3.5-flash-medium': 'gemini-3.8-flash-medium',
