@@ -28,7 +28,13 @@ import { Compositor, DrawCommand, MobileViewState } from '../src/ui/compositor.j
 import type { NodeDragEvent, NodeHit, CameraChangeEvent } from '../src/ui/compositor.js';
 import type { SceneOp, SceneTheme } from '../src/ui/gl/scene-types.js';
 import { isScreenAnchor } from '../src/ui/gl/scene-types.js';
-import { shouldDeferToBrowserClipboard } from './clipboard-shortcuts.js';
+import {
+  shouldDeferToBrowserClipboard,
+  shouldReadBrowserClipboardOnKeydown,
+  isBrowserTabSwitchShortcut,
+  pickClipboardImageType,
+  imageExtensionForMime,
+} from './clipboard-shortcuts.js';
 import type { AbjectId } from '../src/core/types.js';
 import type {
   BackendToFrontendMsg,
@@ -3980,6 +3986,34 @@ export class FrontendClient {
       return;
     }
 
+    // Prevent browsers from hijacking Ctrl+PageUp / Ctrl+PageDown to switch
+    // browser tabs when a surface is focused, while still forwarding the key
+    // event to the focused surface (e.g. TerminalView tab switching).
+    if (isBrowserTabSwitchShortcut(e)) {
+      e.preventDefault();
+    }
+
+    // Ctrl+Shift+V: browsers and Electron do not reliably fire a native DOM
+    // paste event with image payloads for Ctrl+Shift+V, so read the OS
+    // clipboard via the Async Clipboard API to upload image/* via uploadFile
+    // (or send pasteText), falling back to backend keydown if unavailable.
+    if (shouldReadBrowserClipboardOnKeydown(e)) {
+      e.preventDefault();
+      if (type === 'keydown' && !e.repeat) {
+        void this.pasteFromBrowserClipboard(this.focusedSurface, {
+          key: e.key,
+          code: e.code,
+          modifiers: {
+            shift: e.shiftKey,
+            ctrl: e.ctrlKey,
+            alt: e.altKey,
+            meta: e.metaKey,
+          },
+        });
+      }
+      return;
+    }
+
     // Let clipboard shortcuts through so browser fires paste/copy/cut events,
     // while still forwarding Ctrl+C / Ctrl+X when nothing is selected (e.g. TerminalView).
     if (this.shouldDeferToBrowserClipboard(e)) {
@@ -4007,6 +4041,84 @@ export class FrontendClient {
     return shouldDeferToBrowserClipboard(e, this.currentSelectedText.length > 0);
   }
 
+  private async pasteFromBrowserClipboard(
+    surfaceId: string,
+    fallbackKey: {
+      key: string;
+      code: string;
+      modifiers: { shift: boolean; ctrl: boolean; alt: boolean; meta: boolean };
+    },
+  ): Promise<void> {
+    const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
+    if (clipboard && typeof clipboard.read === 'function') {
+      try {
+        const items = await clipboard.read();
+        const imageFiles: File[] = [];
+        let plainText = '';
+        let n = 0;
+        for (const item of items) {
+          const imageType = pickClipboardImageType(item.types);
+          if (imageType) {
+            const blob = await item.getType(imageType);
+            const ext = imageExtensionForMime(imageType);
+            imageFiles.push(
+              new File([blob], `pasted-image-${this.nextUploadSeq + n}.${ext}`, { type: imageType }),
+            );
+            n++;
+            continue;
+          }
+          if (!plainText && item.types.includes('text/plain')) {
+            const blob = await item.getType('text/plain');
+            plainText = await blob.text();
+          }
+        }
+        if (imageFiles.length > 0 && !this.nodeKeyFocus) {
+          for (const file of imageFiles) {
+            void this.uploadFile(file, surfaceId, true);
+          }
+          return;
+        }
+        if (plainText) {
+          this.sendToBackend({
+            type: 'input',
+            inputType: 'paste',
+            surfaceId,
+            pasteText: plainText,
+          });
+          return;
+        }
+      } catch {
+        // Async clipboard.read() denied or unavailable; try readText() below.
+      }
+    }
+
+    if (clipboard && typeof clipboard.readText === 'function') {
+      try {
+        const pasteText = await clipboard.readText();
+        if (pasteText) {
+          this.sendToBackend({
+            type: 'input',
+            inputType: 'paste',
+            surfaceId,
+            pasteText,
+          });
+          return;
+        }
+      } catch {
+        // Async clipboard.readText() denied or unavailable; fall back to backend keydown.
+      }
+    }
+
+    this.sendToBackend({
+      type: 'input',
+      inputType: 'keydown',
+      surfaceId,
+      key: fallbackKey.key,
+      code: fallbackKey.code,
+      modifiers: fallbackKey.modifiers,
+    });
+  }
+
   private handlePasteEvent(e: ClipboardEvent): void {
     // A focusable node holding the keys takes pasted text, window or no window.
     if (!this.focusedSurface && !this.nodeKeyFocus) return;
@@ -4030,7 +4142,7 @@ export class FrontendClient {
         // Clipboard images often have no name — synthesize a stable one.
         const named = file.name
           ? file
-          : new File([file], `pasted-image-${this.nextUploadSeq + n}.${(file.type.split('/')[1] || 'png')}`, { type: file.type });
+          : new File([file], `pasted-image-${this.nextUploadSeq + n}.${imageExtensionForMime(file.type || 'image/png')}`, { type: file.type });
         n++;
         void this.uploadFile(named, this.focusedSurface, true);
       }

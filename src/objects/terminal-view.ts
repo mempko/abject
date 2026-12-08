@@ -63,6 +63,24 @@ const TERMINAL_VIEW_INTERFACE: InterfaceId = 'abjects:terminal-view';
 const WIN_W = 900;
 const WIN_H = 600;
 
+/**
+ * Return the tab immediately before (-1) or after (+1) the active tab,
+ * wrapping around at the ends of the strip. Returns undefined when fewer
+ * than two tabs are open.
+ */
+export function adjacentTab(state: TabSetState, direction: -1 | 1): TerminalTab | undefined {
+  tabSetInvariants(state);
+  require(direction === -1 || direction === 1, 'direction must be -1 or 1');
+  const count = state.tabs.length;
+  if (count < 2) return undefined;
+  const currentIdx = state.tabs.findIndex(t => t.id === state.activeId);
+  invariant(currentIdx >= 0 && currentIdx < count, 'active tab must exist in tab list');
+  const nextIdx = (currentIdx + direction + count) % count;
+  const target = state.tabs[nextIdx];
+  ensure(target !== undefined && target.id !== state.activeId, 'adjacentTab must resolve a different tab when multiple tabs exist');
+  return target;
+}
+
 /** One character cell. Monospace advance is ~0.6em for the code stack. */
 const FONT_SIZE = 14;
 const CELL_W = 8.4;
@@ -498,6 +516,9 @@ interface InputPayload {
   button?: number;
   deltaY?: number;
   pasteText?: string;
+  image?: string;
+  name?: string;
+  mimeType?: string;
   width?: number;
   height?: number;
 }
@@ -1367,6 +1388,22 @@ export class TerminalView extends Abject {
   }
 
   /**
+   * Switch to the previous (-1) or next (+1) tab, wrapping around at the ends.
+   * Always keeps keyboard focus on the terminal canvas.
+   */
+  private async cycleTab(win: TerminalWindowState, direction: -1 | 1): Promise<void> {
+    require(direction === -1 || direction === 1, 'direction must be -1 or 1');
+    tabSetInvariants(win.tabs);
+    const target = adjacentTab(win.tabs, direction);
+    if (!target) {
+      await this.focusCanvas(win);
+      return;
+    }
+    await this.activateTab(win, target.id);
+    if (this.windowsMap.has(win.windowId)) tabSetInvariants(win.tabs);
+  }
+
+  /**
    * Close one tab's shell, leaving the others running.
    *
    * A tab that is not showing closes silently; the shown one hands the canvas to
@@ -1657,6 +1694,16 @@ export class TerminalView extends Abject {
       : (this.findWindowByCanvas(msg.routing.from) ?? this.resolveWindow());
     if (!win) return;
 
+    if (type === 'keydown') {
+      const mods = payload.modifiers ?? {};
+      const isCtrlOnly = Boolean(mods.ctrl) && !mods.shift && !mods.alt && !mods.meta;
+      const key = payload.key || payload.code;
+      if (isCtrlOnly && (key === 'PageUp' || key === 'PageDown')) {
+        await this.cycleTab(win, key === 'PageUp' ? -1 : 1);
+        return;
+      }
+    }
+
     if (type === 'canvasResize') {
       this.applyCanvasSize(win, payload.width ?? 0, payload.height ?? 0);
       await this.onCanvasResize(win);
@@ -1703,6 +1750,10 @@ export class TerminalView extends Abject {
   }
 
   private async onPaste(win: TerminalWindowState, payload: InputPayload): Promise<void> {
+    if (payload.image !== undefined) {
+      await this.pasteImage(win, payload.image, payload.name, payload.mimeType);
+      return;
+    }
     const text = payload.pasteText;
     if (typeof text === 'string' && text.length > 0) { await this.pasteText(win, text); return; }
     await this.pasteFromClipboard(win);
@@ -1713,6 +1764,39 @@ export class TerminalView extends Abject {
     if (!sessionId) return;
     try { await this.request(request(this.id, sessionId, 'paste', { text })); }
     catch (err) { log.warn('paste into the terminal failed', err); }
+  }
+
+  private async pasteImage(
+    win: TerminalWindowState,
+    image: string,
+    name?: string,
+    mimeType?: string,
+  ): Promise<void> {
+    require(typeof image === 'string' && image.length > 0, 'pasted image must be a non-empty data URL');
+    require(image.startsWith('data:image/'), 'pasted image must be a data:image/ URL');
+    if (name !== undefined) require(typeof name === 'string', 'pasted image name must be a string');
+    if (mimeType !== undefined) require(typeof mimeType === 'string' && mimeType.length > 0, 'pasted image mimeType must be a non-empty string');
+
+    const sessionId = this.activeSessionIdFor(win);
+    if (!sessionId) return;
+
+    const reqPayload: { image: string; name?: string; mimeType?: string } = { image };
+    if (name !== undefined) reqPayload.name = name;
+    if (mimeType !== undefined) reqPayload.mimeType = mimeType;
+
+    try {
+      const reply = await this.request<{ success: boolean; path?: string; error?: string }>(
+        request(this.id, sessionId, 'pasteImage', reqPayload),
+      );
+      if (reply && reply.success) {
+        ensure(typeof reply.path === 'string' && reply.path.length > 0, 'successful pasteImage must return a non-empty file path');
+      } else if (reply && !reply.success) {
+        log.warn('image paste into the terminal failed', reply.error ?? 'unknown error');
+      }
+    } catch (err) {
+      log.warn('image paste into the terminal failed', err);
+      throw err;
+    }
   }
 
   /**

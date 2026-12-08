@@ -1,8 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  imageExtensionForMime,
   isApplePlatform,
+  isBrowserTabSwitchShortcut,
+  pickClipboardImageType,
   shouldDeferToBrowserClipboard,
+  shouldReadBrowserClipboardOnKeydown,
   type ClipboardKeyEvent,
 } from './clipboard-shortcuts.js';
 
@@ -131,5 +135,95 @@ describe('isApplePlatform', () => {
     assert.equal(isApplePlatform('Linux x86_64'), false);
     assert.equal(isApplePlatform('Win32'), false);
     assert.equal(isApplePlatform(''), false);
+  });
+});
+
+describe('shouldReadBrowserClipboardOnKeydown', () => {
+  it('matches Ctrl+Shift+V (case-insensitive) without Alt or Meta', () => {
+    assert.equal(
+      shouldReadBrowserClipboardOnKeydown(keyEvent('V', { ctrlKey: true, shiftKey: true })),
+      true,
+    );
+    assert.equal(
+      shouldReadBrowserClipboardOnKeydown(keyEvent('v', { ctrlKey: true, shiftKey: true })),
+      true,
+    );
+  });
+
+  it('rejects Ctrl+V, Cmd+Shift+V, Alt combos, and other keys', () => {
+    assert.equal(
+      shouldReadBrowserClipboardOnKeydown(keyEvent('v', { ctrlKey: true })),
+      false,
+    );
+    assert.equal(
+      shouldReadBrowserClipboardOnKeydown(keyEvent('V', { ctrlKey: true, shiftKey: true, metaKey: true })),
+      false,
+    );
+    assert.equal(
+      shouldReadBrowserClipboardOnKeydown(keyEvent('V', { ctrlKey: true, shiftKey: true, altKey: true })),
+      false,
+    );
+    assert.equal(
+      shouldReadBrowserClipboardOnKeydown(keyEvent('C', { ctrlKey: true, shiftKey: true })),
+      false,
+    );
+  });
+});
+
+describe('isBrowserTabSwitchShortcut', () => {
+  it('matches Ctrl+PageUp and Ctrl+PageDown by key or code without other modifiers', () => {
+    assert.equal(
+      isBrowserTabSwitchShortcut(keyEvent('PageUp', { ctrlKey: true })),
+      true,
+    );
+    assert.equal(
+      isBrowserTabSwitchShortcut(keyEvent('PageDown', { ctrlKey: true })),
+      true,
+    );
+    assert.equal(
+      isBrowserTabSwitchShortcut(keyEvent('Unidentified', { code: 'PageUp', ctrlKey: true })),
+      true,
+    );
+    assert.equal(
+      isBrowserTabSwitchShortcut(keyEvent('Unidentified', { code: 'PageDown', ctrlKey: true })),
+      true,
+    );
+  });
+
+  it('rejects unmodified PageUp/PageDown and extra modifiers', () => {
+    assert.equal(isBrowserTabSwitchShortcut(keyEvent('PageUp')), false);
+    assert.equal(
+      isBrowserTabSwitchShortcut(keyEvent('PageUp', { ctrlKey: true, shiftKey: true })),
+      false,
+    );
+    assert.equal(
+      isBrowserTabSwitchShortcut(keyEvent('PageDown', { ctrlKey: true, altKey: true })),
+      false,
+    );
+    assert.equal(
+      isBrowserTabSwitchShortcut(keyEvent('PageDown', { ctrlKey: true, metaKey: true })),
+      false,
+    );
+  });
+});
+
+describe('pickClipboardImageType and imageExtensionForMime', () => {
+  it('prefers image/png when multiple image types exist and falls back to other image/* types', () => {
+    assert.equal(
+      pickClipboardImageType(['text/plain', 'image/jpeg', 'image/png']),
+      'image/png',
+    );
+    assert.equal(
+      pickClipboardImageType(['text/plain', 'image/webp']),
+      'image/webp',
+    );
+    assert.equal(pickClipboardImageType(['text/plain', 'text/html']), undefined);
+  });
+
+  it('maps image MIME types to clean file extensions', () => {
+    assert.equal(imageExtensionForMime('image/png'), 'png');
+    assert.equal(imageExtensionForMime('image/jpeg'), 'jpg');
+    assert.equal(imageExtensionForMime('image/svg+xml'), 'svg');
+    assert.equal(imageExtensionForMime('image/webp; charset=binary'), 'webp');
   });
 });

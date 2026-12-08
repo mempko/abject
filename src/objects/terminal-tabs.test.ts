@@ -992,3 +992,210 @@ test('tab switch, active-tab click, and rename-row close refocus the terminal ca
     await view.hide();
   }
 });
+
+test('Ctrl+PageUp and Ctrl+PageDown switch tabs with wrap-around, preserve canvas focus, and do not leak to PTY', async () => {
+  const bus = new MessageBus();
+  const display = await new Display().wire(bus);
+  const consent = await new Consent().wire(bus);
+  const clipboard = await new FakeClipboard().wire(bus);
+  const view = new Harness(display, consent, clipboard);
+  await view.init(bus, undefined);
+
+  try {
+    assert.equal(await view.show(), true, 'terminal window opens');
+    const state1 = (await view.getState()) as any;
+    const winId = state1.windowId as AbjectId;
+    const tab1Id = state1.activeTabId as string;
+    const session1 = state1.sessionId as AbjectId;
+    const canvas = display.canvasFor(winId)!;
+    const rootLayout = display.rootLayoutFor(winId)!;
+    assert.ok(canvas && rootLayout, 'window has canvas and root layout');
+
+    const canvasFocusCount = () => display.focusCalls.filter(
+      c => c.windowId === winId && c.widgetId === canvas.id && c.parentChildId === rootLayout.id,
+    ).length;
+
+    // Put tab 1's PTY into cat -v so any leaked CSI escape sequence would be printed visibly.
+    await consent.writeTo(session1, "printf 'CAT-READY-%s\\n' 1 && cat -v\n");
+    await until(async () => ((await consent.screenText(session1)).includes('CAT-READY-1') ? true : undefined), 'tab 1 cat -v ready');
+
+    // Single-tab no-op still keeps focus on canvas and does not leak to PTY.
+    const beforeSingle = canvasFocusCount();
+    await canvas.call(view.id, 'input', { type: 'keydown', key: 'PageUp', code: 'PageUp', modifiers: { ctrl: true } });
+    await canvas.call(view.id, 'input', { type: 'keydown', key: 'PageDown', code: 'PageDown', modifiers: { ctrl: true } });
+    assert.equal(((await view.getState(winId)) as any).activeTabId, tab1Id, 'single tab stays active on Ctrl+PageUp/PageDown');
+    assert.ok(canvasFocusCount() >= beforeSingle + 2, 'single-tab Ctrl+PageUp/PageDown keeps canvas focused');
+
+    // Open tabs 2 and 3; active tab is now tab 3.
+    const opened2 = (await view.newTab(undefined, 'second', winId)) as any;
+    assert.equal(opened2.success, true, 'second tab opens');
+    const tab2Id = opened2.tabId as string;
+    const session2 = ((await view.getState(winId)) as any).sessionId as AbjectId;
+    await consent.writeTo(session2, "printf 'CAT-READY-%s\\n' 2 && cat -v\n");
+    await until(async () => ((await consent.screenText(session2)).includes('CAT-READY-2') ? true : undefined), 'tab 2 cat -v ready');
+
+    const opened3 = (await view.newTab(undefined, 'third', winId)) as any;
+    assert.equal(opened3.success, true, 'third tab opens');
+    const tab3Id = opened3.tabId as string;
+    const session3 = ((await view.getState(winId)) as any).sessionId as AbjectId;
+    await consent.writeTo(session3, "printf 'CAT-READY-%s\\n' 3 && cat -v\n");
+    await until(async () => ((await consent.screenText(session3)).includes('CAT-READY-3') ? true : undefined), 'tab 3 cat -v ready');
+    assert.equal(((await view.getState(winId)) as any).activeTabId, tab3Id, 'tab 3 starts active');
+
+    // Ctrl+PageDown wraps from tab 3 -> tab 1.
+    let beforeFocus = canvasFocusCount();
+    await canvas.call(view.id, 'input', { type: 'keydown', key: 'PageDown', code: 'PageDown', modifiers: { ctrl: true } });
+    assert.equal(((await view.getState(winId)) as any).activeTabId, tab1Id, 'Ctrl+PageDown wraps from last tab to first tab');
+    assert.ok(canvasFocusCount() > beforeFocus, 'canvas stays focused after wrap-forward switch');
+
+    // Ctrl+PageDown advances tab 1 -> tab 2.
+    beforeFocus = canvasFocusCount();
+    await canvas.call(view.id, 'input', { type: 'keydown', key: 'PageDown', code: 'PageDown', modifiers: { ctrl: true } });
+    assert.equal(((await view.getState(winId)) as any).activeTabId, tab2Id, 'Ctrl+PageDown moves from tab 1 to tab 2');
+    assert.ok(canvasFocusCount() > beforeFocus, 'canvas stays focused after next-tab switch');
+
+    // Ctrl+PageUp moves back tab 2 -> tab 1.
+    beforeFocus = canvasFocusCount();
+    await canvas.call(view.id, 'input', { type: 'keydown', key: 'PageUp', code: 'PageUp', modifiers: { ctrl: true } });
+    assert.equal(((await view.getState(winId)) as any).activeTabId, tab1Id, 'Ctrl+PageUp moves from tab 2 to tab 1');
+    assert.ok(canvasFocusCount() > beforeFocus, 'canvas stays focused after prev-tab switch');
+
+    // Ctrl+PageUp wraps from tab 1 -> tab 3.
+    beforeFocus = canvasFocusCount();
+    await canvas.call(view.id, 'input', { type: 'keydown', key: 'PageUp', code: 'PageUp', modifiers: { ctrl: true } });
+    assert.equal(((await view.getState(winId)) as any).activeTabId, tab3Id, 'Ctrl+PageUp wraps from first tab to last tab');
+    assert.ok(canvasFocusCount() > beforeFocus, 'canvas stays focused after wrap-backward switch');
+
+    // Flush each tab's cat -v stream and verify no Ctrl+PageUp/PageDown CSI bytes leaked into any PTY.
+    await consent.writeTo(session1, 'FLUSH-1\n');
+    await consent.writeTo(session2, 'FLUSH-2\n');
+    await consent.writeTo(session3, 'FLUSH-3\n');
+    await until(async () => ((await consent.screenText(session1)).includes('FLUSH-1') ? true : undefined), 'tab 1 flush');
+    await until(async () => ((await consent.screenText(session2)).includes('FLUSH-2') ? true : undefined), 'tab 2 flush');
+    await until(async () => ((await consent.screenText(session3)).includes('FLUSH-3') ? true : undefined), 'tab 3 flush');
+
+    for (const [label, session] of [['tab 1', session1], ['tab 2', session2], ['tab 3', session3]] as const) {
+      const screen = await consent.screenText(session);
+      assert.ok(!screen.includes('5;5~') && !screen.includes('6;5~'), `${label} PTY received no leaked Ctrl+PageUp/PageDown sequence`);
+    }
+
+    // Normal typing immediately reaches the newly active tab (tab 3).
+    for (const [key, code] of [['O', 'KeyO'], ['K', 'KeyK'], ['Enter', 'Enter']] as const) {
+      await canvas.call(view.id, 'input', { type: 'keydown', key, code, modifiers: {} });
+    }
+    await until(async () => ((await consent.screenText(session3)).includes('OK') ? true : undefined), 'active tab 3 receives normal keyboard input');
+
+    // Unmatched modifier combinations do not switch tabs.
+    await canvas.call(view.id, 'input', { type: 'keydown', key: 'PageUp', code: 'PageUp', modifiers: { ctrl: true, shift: true } });
+    await canvas.call(view.id, 'input', { type: 'keydown', key: 'PageDown', code: 'PageDown', modifiers: {} });
+    assert.equal(((await view.getState(winId)) as any).activeTabId, tab3Id, 'Ctrl+Shift+PageUp and plain PageDown do not switch tabs');
+  } finally {
+    await view.hide();
+  }
+});
+
+test('clipboard image paste writes byte-identical temp file, delivers path to active PTY (including bracketed paste), avoids Clipboard.read fallback, and rejects invalid payloads', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const bus = new MessageBus();
+  const display = await new Display().wire(bus);
+  const consent = await new Consent().wire(bus);
+  const clipboard = await new FakeClipboard().wire(bus);
+  const view = new Harness(display, consent, clipboard);
+  await view.init(bus, undefined);
+
+  const createdFiles: string[] = [];
+  const pngBytes = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN1sAAAAASUVORK5CYII=',
+    'base64',
+  );
+  const pngDataUrl = `data:image/png;base64,${pngBytes.toString('base64')}`;
+
+  try {
+    assert.equal(await view.show(), true, 'terminal window opens');
+    const state1 = (await view.getState()) as any;
+    const winId = state1.windowId as AbjectId;
+    const session1 = state1.sessionId as AbjectId;
+    const canvas = display.canvasFor(winId)!;
+    assert.ok(canvas, 'window has canvas');
+
+    clipboard.text = 'STALE-TEXT-CLIPBOARD-DO-NOT-PASTE';
+    const readsBefore = clipboard.reads;
+
+    // Tab 1: plain shell read captures the exact pasted file path.
+    await consent.writeTo(session1, "printf 'IMG-READY-%s\\n' 1 && IFS= read -r P && printf 'GOT_IMG=%s<%s>\\n' 'OK' \"$P\"\n");
+    await until(async () => ((await consent.screenText(session1)).includes('IMG-READY-1') ? true : undefined), 'tab 1 ready for image paste');
+
+    await canvas.call(view.id, 'input', {
+      type: 'paste',
+      image: pngDataUrl,
+      name: 'clip-shot.png',
+      mimeType: 'image/png',
+    });
+    await canvas.call(view.id, 'input', { type: 'keydown', key: 'Enter', code: 'Enter', modifiers: {} });
+
+    const tab1Path = await until(async () => {
+      const joined = (await consent.screenText(session1)).split('\n').map(l => l.trimEnd()).join('');
+      const m = joined.match(/GOT_IMG=OK<([^>]+)>/);
+      return m ? m[1] : undefined;
+    }, 'tab 1 PTY to receive pasted image path');
+    createdFiles.push(tab1Path);
+
+    assert.ok(path.isAbsolute(tab1Path), 'pasted image path delivered to PTY must be absolute');
+    assert.ok(tab1Path.endsWith('.png'), 'pasted image temp file preserves png extension');
+    assert.ok(fs.existsSync(tab1Path), 'pasted image temp file exists on disk');
+    assert.deepEqual(fs.readFileSync(tab1Path), pngBytes, 'pasted image temp file is byte-identical to source PNG');
+    assert.equal(clipboard.reads, readsBefore, 'image paste does not fall back to text-only Clipboard.read');
+    assert.ok(!(await consent.screenText(session1)).includes('STALE-TEXT-CLIPBOARD-DO-NOT-PASTE'), 'stale text clipboard never reaches tab 1 PTY');
+
+    // Tab 2: enable bracketed paste mode (as tmux / Claude / Codex / Antigravity do) and verify path delivery.
+    const opened2 = (await view.newTab(undefined, 'tmux-tab', winId)) as any;
+    assert.equal(opened2.success, true, 'second tab opens');
+    const session2 = ((await view.getState(winId)) as any).sessionId as AbjectId;
+    await consent.writeTo(session2, "printf '\\033[?2004hBP-READY-%s\\n' 2 && cat -v\n");
+    await until(async () => ((await consent.screenText(session2)).includes('BP-READY-2') ? true : undefined), 'tab 2 bracketed paste ready');
+
+    await canvas.call(view.id, 'input', {
+      type: 'paste',
+      image: pngDataUrl,
+      name: 'tmux-shot.png',
+      mimeType: 'image/png',
+    });
+    await canvas.call(view.id, 'input', { type: 'keydown', key: 'Enter', code: 'Enter', modifiers: {} });
+
+    const tab2Path = await until(async () => {
+      const joined = (await consent.screenText(session2)).split('\n').map(l => l.trimEnd()).join('');
+      const m = joined.match(/\^\[\[200~([^^\s]+?\.png)\^\[\[201~/);
+      return m ? m[1] : undefined;
+    }, 'tab 2 PTY to receive bracketed pasted image path');
+    createdFiles.push(tab2Path);
+
+    assert.ok(path.isAbsolute(tab2Path), 'bracketed pasted image path must be absolute');
+    assert.notEqual(tab2Path, tab1Path, 'each image paste creates a distinct temp file');
+    assert.deepEqual(fs.readFileSync(tab2Path), pngBytes, 'tab 2 pasted image temp file is byte-identical to source PNG');
+    assert.ok(!(await consent.screenText(session1)).includes(tab2Path), 'tab 1 never receives image paste meant for active tab 2');
+
+    // DbC rejections for invalid image payloads must fail cleanly and never fall back to Clipboard.read.
+    await assert.rejects(
+      () => canvas.call(view.id, 'input', { type: 'paste', image: '', mimeType: 'image/png' }),
+      /non-empty|data:image/i,
+      'empty image payload is rejected by contract',
+    );
+    await assert.rejects(
+      () => canvas.call(view.id, 'input', { type: 'paste', image: 'data:text/plain;base64,aGVsbG8=', mimeType: 'text/plain' }),
+      /data:image/i,
+      'non-image data URL is rejected by contract',
+    );
+    await assert.rejects(
+      () => canvas.call(view.id, 'input', { type: 'paste', image: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=', name: 'vector.svg', mimeType: 'image/svg+xml' }),
+      /unsupported|mime|svg|image/i,
+      'disallowed image/svg+xml MIME type is rejected by TerminalSession contract',
+    );
+    assert.equal(clipboard.reads, readsBefore, 'rejected image payloads never fall back to text-only Clipboard.read');
+  } finally {
+    for (const filePath of createdFiles) {
+      fs.rmSync(filePath, { force: true });
+    }
+    await view.hide();
+  }
+});

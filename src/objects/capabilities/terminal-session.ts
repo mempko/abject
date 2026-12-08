@@ -14,12 +14,15 @@
  * supervisor (`Terminal`). Nothing else can type into it or read it.
  *
  * Clipboard: this object never reads or writes a clipboard. OSC 52 replies from
- * the emulator are dropped rather than answered, and paste arrives as text the
- * caller obtained through the `Clipboard` capability, which asks PermissionBroker
- * itself. A program inside the session therefore cannot reach the person's
- * clipboard through the terminal.
+ * the emulator are dropped rather than answered, and paste arrives as text or
+ * image data the owner view explicitly sends. A program inside the session
+ * therefore cannot reach the person's clipboard through the terminal.
  */
-import { require as contractRequire } from '../../core/contracts.js';
+import { randomUUID } from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { ensure, invariant, require as contractRequire } from '../../core/contracts.js';
 import { Abject } from '../../core/abject.js';
 import type { AbjectId, AbjectMessage, InterfaceId } from '../../core/types.js';
 import { trackChild, untrackIfGone } from '../../runtime/child-processes.js';
@@ -84,6 +87,372 @@ const MAX_READ_CHARS = 65536;
 /** One repaint event per frame at most, however many pty chunks arrive. */
 const OUTPUT_EVENT_MS = 16;
 
+const BRACKETED_PASTE_START = '\x1b[200~';
+const BRACKETED_PASTE_END = '\x1b[201~';
+const MAX_MODE_SCAN_TAIL = 64;
+const DEC_MODE_SEQ_RE = /\x1bc|\x1b\[!p|\x1b\[\?([0-9;]+)([hl])/g;
+const DEC_MODE_TAIL_RE = /\x1b(?:\[(?:!|\?[0-9;]*)?)?$/;
+
+/** Raster image MIME types accepted for clipboard image paste, mapped to file extension. */
+export const ALLOWED_IMAGE_MIME_TYPES: Readonly<Record<string, string>> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'image/bmp': 'bmp',
+  'image/avif': 'avif',
+};
+
+/** Maximum decoded byte size accepted for a single pasted clipboard image (20 MiB). */
+export const MAX_PASTED_IMAGE_BYTES = 20 * 1024 * 1024;
+/** Maximum number of retained paste image files kept in the temp directory. */
+export const MAX_PASTED_IMAGE_FILES = 64;
+/** Maximum total bytes retained across paste image files in the temp directory (200 MiB). */
+export const MAX_PASTED_IMAGE_TOTAL_BYTES = 200 * 1024 * 1024;
+/** Maximum age of a retained paste image file before opportunistic pruning (24 hours). */
+export const MAX_PASTED_IMAGE_AGE_MS = 24 * 60 * 60 * 1000;
+
+const MAX_IMAGE_NAME_STEM_LEN = 24;
+const PASTE_FILE_PATTERN = /^paste-\d+-[a-f0-9]{12}(?:-[a-zA-Z0-9_-]{1,24})?\.(?:png|jpg|gif|webp|bmp|avif)$/;
+
+export interface BracketedPasteScanState {
+  enabled: boolean;
+  tail: string;
+}
+
+export interface PasteImagePayload {
+  image: string;
+  name?: string;
+  mimeType?: string;
+}
+
+export interface DecodedPastedImage {
+  bytes: Buffer;
+  mimeType: string;
+  ext: string;
+}
+
+export interface MaterializedPastedImage {
+  path: string;
+  mimeType: string;
+  bytes: number;
+}
+
+export interface PasteImageResult {
+  success: boolean;
+  path?: string;
+  mimeType?: string;
+  bytes?: number;
+  bracketed?: boolean;
+  error?: string;
+}
+
+export interface PrunePastedImagesOptions {
+  keepFileName?: string;
+  maxFiles?: number;
+  maxTotalBytes?: number;
+  maxAgeMs?: number;
+  nowMs?: number;
+}
+
+/**
+ * Track DEC private mode 2004 (bracketed paste) across PTY output chunks.
+ * Recognises DECSET/DECRST (?2004h / ?2004l, including multi-parameter CSI
+ * sequences) as well as full/soft terminal resets (ESC c, ESC [ ! p).
+ */
+export function scanBracketedPasteMode(
+  chunk: string,
+  state: BracketedPasteScanState,
+): BracketedPasteScanState {
+  contractRequire(typeof chunk === 'string', 'terminal output chunk must be a string');
+  contractRequire(typeof state.enabled === 'boolean', 'bracketed paste state must be boolean');
+  contractRequire(
+    typeof state.tail === 'string' && state.tail.length <= MAX_MODE_SCAN_TAIL,
+    'mode scan tail must stay bounded',
+  );
+
+  if (state.tail.length === 0 && !chunk.includes('\x1b')) return state;
+
+  const combined = state.tail + chunk;
+  let enabled = state.enabled;
+  DEC_MODE_SEQ_RE.lastIndex = 0;
+  let lastMatchEnd = 0;
+  let match: RegExpExecArray | null;
+  while ((match = DEC_MODE_SEQ_RE.exec(combined)) !== null) {
+    lastMatchEnd = match.index + match[0].length;
+    if (match[1] !== undefined && match[2] !== undefined) {
+      const params = match[1].split(';');
+      if (params.includes('2004')) {
+        enabled = match[2] === 'h';
+      }
+    } else {
+      enabled = false;
+    }
+  }
+
+  const remainder = combined.slice(lastMatchEnd);
+  const tailMatch = DEC_MODE_TAIL_RE.exec(remainder);
+  const tail = tailMatch && tailMatch[0].length <= MAX_MODE_SCAN_TAIL ? tailMatch[0] : '';
+
+  ensure(typeof enabled === 'boolean', 'scanned bracketed paste state must be boolean');
+  ensure(tail.length <= MAX_MODE_SCAN_TAIL, 'scanned mode tail must stay bounded');
+  return { enabled, tail };
+}
+
+/**
+ * Format text (or an image file path) for PTY paste delivery, applying
+ * bracketed paste framing only when the active terminal program enabled
+ * DEC private mode 2004.
+ */
+export function formatTerminalPaste(text: string, bracketedPasteMode: boolean): string {
+  contractRequire(typeof text === 'string' && text.length > 0, 'paste text must be non-empty');
+  contractRequire(typeof bracketedPasteMode === 'boolean', 'bracketedPasteMode must be boolean');
+  if (!bracketedPasteMode) return text;
+  const safeBody = text.replaceAll(BRACKETED_PASTE_END, '');
+  const formatted = `${BRACKETED_PASTE_START}${safeBody}${BRACKETED_PASTE_END}`;
+  ensure(
+    formatted.startsWith(BRACKETED_PASTE_START)
+      && formatted.endsWith(BRACKETED_PASTE_END)
+      && !safeBody.includes(BRACKETED_PASTE_END),
+    'bracketed paste payload must be cleanly framed',
+  );
+  return formatted;
+}
+
+function normalizeImageMime(raw: string): string {
+  const base = raw.split(';')[0].trim().toLowerCase();
+  return base === 'image/jpg' ? 'image/jpeg' : base;
+}
+
+/**
+ * Validate and decode a clipboard image data URL (`data:image/<type>;base64,...`).
+ * Enforces raster MIME allowlist, optional declared MIME agreement, strict
+ * base64 syntax, and bounded non-empty decoded byte size.
+ */
+export function decodePastedImage(payload: PasteImagePayload): DecodedPastedImage {
+  contractRequire(payload !== null && typeof payload === 'object', 'pasted image payload is required');
+  contractRequire(typeof payload.image === 'string' && payload.image.length > 0, 'pasted image data URL is required');
+
+  const commaIdx = payload.image.indexOf(',');
+  contractRequire(commaIdx > 0, 'pasted image must be a base64 data URL');
+
+  const header = payload.image.slice(0, commaIdx);
+  const headerMatch = /^data:([a-zA-Z0-9.+-]+\/[a-zA-Z0-9.+-]+);base64$/i.exec(header);
+  contractRequire(headerMatch !== null, 'pasted image must use data:image/<type>;base64,... encoding');
+
+  const dataUrlMime = normalizeImageMime(headerMatch[1]);
+  const ext = ALLOWED_IMAGE_MIME_TYPES[dataUrlMime];
+  contractRequire(ext !== undefined, `unsupported clipboard image MIME type: ${dataUrlMime}`);
+
+  if (payload.mimeType !== undefined) {
+    contractRequire(
+      typeof payload.mimeType === 'string' && payload.mimeType.trim().length > 0,
+      'mimeType must be a non-empty string when provided',
+    );
+    const declaredMime = normalizeImageMime(payload.mimeType);
+    contractRequire(
+      declaredMime === dataUrlMime,
+      `declared mimeType (${declaredMime}) does not match data URL MIME type (${dataUrlMime})`,
+    );
+  }
+
+  const rawEncoded = payload.image.slice(commaIdx + 1);
+  const maxEncodedWithOverhead = Math.ceil(MAX_PASTED_IMAGE_BYTES / 3) * 4 + 1024;
+  contractRequire(rawEncoded.length > 0, 'pasted image base64 payload must be non-empty');
+  contractRequire(
+    rawEncoded.length <= maxEncodedWithOverhead,
+    `pasted image exceeds ${MAX_PASTED_IMAGE_BYTES} byte limit`,
+  );
+
+  const cleanBase64 = rawEncoded.replace(/\s+/g, '');
+  const maxCleanBase64 = Math.ceil(MAX_PASTED_IMAGE_BYTES / 3) * 4;
+  contractRequire(cleanBase64.length > 0, 'pasted image base64 payload must be non-empty');
+  contractRequire(
+    cleanBase64.length <= maxCleanBase64,
+    `pasted image exceeds ${MAX_PASTED_IMAGE_BYTES} byte limit`,
+  );
+  contractRequire(
+    cleanBase64.length % 4 !== 1 && /^[A-Za-z0-9+/]+={0,2}$/.test(cleanBase64),
+    'pasted image contains invalid base64 data',
+  );
+
+  const bytes = Buffer.from(cleanBase64, 'base64');
+  contractRequire(bytes.length > 0, 'pasted image decoded to zero bytes');
+  contractRequire(
+    bytes.length <= MAX_PASTED_IMAGE_BYTES,
+    `pasted image exceeds ${MAX_PASTED_IMAGE_BYTES} byte limit`,
+  );
+
+  ensure(bytes.length > 0 && bytes.length <= MAX_PASTED_IMAGE_BYTES, 'decoded image bytes must be bounded and non-empty');
+  ensure(ALLOWED_IMAGE_MIME_TYPES[dataUrlMime] === ext, 'decoded image MIME type must remain allowlisted');
+  return { bytes, mimeType: dataUrlMime, ext };
+}
+
+/** Private per-user directory under os.tmpdir() used for pasted clipboard images. */
+export function pastedImagesDir(): string {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  const leaf = uid !== undefined ? `abject-terminal-images-${uid}` : 'abject-terminal-images';
+  const dir = path.join(path.resolve(os.tmpdir()), leaf);
+  ensure(isPathInsideDir(dir, os.tmpdir()), 'pasted images directory must stay inside os.tmpdir()');
+  return dir;
+}
+
+function isPathInsideDir(candidate: string, parentDir: string): boolean {
+  const resolvedParent = path.resolve(parentDir);
+  const resolvedCandidate = path.resolve(candidate);
+  const rel = path.relative(resolvedParent, resolvedCandidate);
+  return rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+/** Check that a file path is a safe private paste image file inside the paste directory under os.tmpdir(). */
+export function isSafePastedImagePath(filePath: string, dir: string = pastedImagesDir()): boolean {
+  if (typeof filePath !== 'string' || filePath.length === 0) return false;
+  if (!path.isAbsolute(filePath)) return false;
+  if (/[\x00-\x1f\x7f]/.test(filePath)) return false;
+  const resolvedDir = path.resolve(dir);
+  const resolvedFile = path.resolve(filePath);
+  if (!isPathInsideDir(resolvedDir, os.tmpdir())) return false;
+  if (path.dirname(resolvedFile) !== resolvedDir) return false;
+  return PASTE_FILE_PATTERN.test(path.basename(resolvedFile));
+}
+
+function sanitizeImageStem(name?: string): string {
+  if (typeof name !== 'string' || name.trim().length === 0) return '';
+  const base = path.basename(name.trim());
+  const ext = path.extname(base);
+  const rawStem = ext.length > 0 && ext.length < base.length ? base.slice(0, -ext.length) : base;
+  return rawStem
+    .replace(/[^a-zA-Z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, MAX_IMAGE_NAME_STEM_LEN);
+}
+
+async function ensurePrivatePastedImagesDir(dir: string): Promise<string> {
+  const resolvedDir = path.resolve(dir);
+  contractRequire(isPathInsideDir(resolvedDir, os.tmpdir()), 'pasted images directory must stay inside os.tmpdir()');
+  await fs.mkdir(resolvedDir, { recursive: true, mode: 0o700 });
+  let stat = await fs.lstat(resolvedDir);
+  ensure(!stat.isSymbolicLink() && stat.isDirectory(), 'pasted images directory must be a real directory');
+  if (typeof process.getuid === 'function') {
+    ensure(stat.uid === process.getuid(), 'pasted images directory must be owned by the current user');
+    if ((stat.mode & 0o077) !== 0) {
+      await fs.chmod(resolvedDir, 0o700);
+      stat = await fs.lstat(resolvedDir);
+    }
+    ensure((stat.mode & 0o077) === 0, 'pasted images directory must be private (0700)');
+  }
+  return resolvedDir;
+}
+
+/**
+ * Opportunistically prune old or excess paste image files in the private temp
+ * directory while preserving the most recent files (so running or detached tmux
+ * panes can continue reading pasted images after a tab closes).
+ */
+export async function prunePastedImages(
+  dir: string = pastedImagesDir(),
+  options: PrunePastedImagesOptions = {},
+): Promise<number> {
+  const resolvedDir = path.resolve(dir);
+  contractRequire(isPathInsideDir(resolvedDir, os.tmpdir()), 'prune directory must stay inside os.tmpdir()');
+  const maxFiles = options.maxFiles ?? MAX_PASTED_IMAGE_FILES;
+  const maxTotalBytes = options.maxTotalBytes ?? MAX_PASTED_IMAGE_TOTAL_BYTES;
+  const maxAgeMs = options.maxAgeMs ?? MAX_PASTED_IMAGE_AGE_MS;
+  const nowMs = options.nowMs ?? Date.now();
+  contractRequire(Number.isInteger(maxFiles) && maxFiles >= 1, 'maxFiles must be a positive integer');
+  contractRequire(Number.isFinite(maxTotalBytes) && maxTotalBytes >= 1, 'maxTotalBytes must be positive');
+  contractRequire(Number.isFinite(maxAgeMs) && maxAgeMs >= 0, 'maxAgeMs must be non-negative');
+
+  let entries: string[];
+  try {
+    entries = await fs.readdir(resolvedDir);
+  } catch {
+    return 0;
+  }
+
+  const candidates: Array<{ name: string; fullPath: string; mtimeMs: number; size: number }> = [];
+  let removed = 0;
+
+  for (const name of entries) {
+    if (!PASTE_FILE_PATTERN.test(name)) continue;
+    const fullPath = path.join(resolvedDir, name);
+    let stat;
+    try {
+      stat = await fs.lstat(fullPath);
+    } catch {
+      continue;
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) continue;
+    if (name !== options.keepFileName && nowMs - stat.mtimeMs > maxAgeMs) {
+      try {
+        await fs.unlink(fullPath);
+        removed += 1;
+      } catch {
+        /* raced with another session */
+      }
+      continue;
+    }
+    candidates.push({ name, fullPath, mtimeMs: stat.mtimeMs, size: stat.size });
+  }
+
+  // Keep newest files first; always retain keepFileName.
+  candidates.sort((a, b) => (b.mtimeMs - a.mtimeMs) || b.name.localeCompare(a.name));
+
+  let keptFiles = 0;
+  let keptBytes = 0;
+  for (const entry of candidates) {
+    const isPinned = entry.name === options.keepFileName;
+    const withinLimits = keptFiles + 1 <= maxFiles && keptBytes + entry.size <= maxTotalBytes;
+    if (isPinned || withinLimits) {
+      keptFiles += 1;
+      keptBytes += entry.size;
+      continue;
+    }
+    try {
+      await fs.unlink(entry.fullPath);
+      removed += 1;
+    } catch {
+      /* raced with another session */
+    }
+  }
+
+  ensure(removed >= 0, 'pruned file count must be non-negative');
+  return removed;
+}
+
+/**
+ * Write a decoded clipboard image to a private file (0600, O_EXCL) inside
+ * the per-user temp directory under os.tmpdir() and run bounded pruning.
+ */
+export async function materializePastedImage(
+  decoded: DecodedPastedImage,
+  name?: string,
+  dir: string = pastedImagesDir(),
+): Promise<MaterializedPastedImage> {
+  contractRequire(Buffer.isBuffer(decoded.bytes) && decoded.bytes.length > 0, 'decoded image bytes must be non-empty');
+  contractRequire(decoded.bytes.length <= MAX_PASTED_IMAGE_BYTES, `pasted image exceeds ${MAX_PASTED_IMAGE_BYTES} byte limit`);
+  contractRequire(ALLOWED_IMAGE_MIME_TYPES[decoded.mimeType] === decoded.ext, 'decoded image MIME type must be allowlisted');
+
+  const resolvedDir = await ensurePrivatePastedImagesDir(dir);
+  const stem = sanitizeImageStem(name);
+  const randomId = randomUUID().replace(/-/g, '').slice(0, 12);
+  const fileName = `paste-${Date.now()}-${randomId}${stem ? `-${stem}` : ''}.${decoded.ext}`;
+  const filePath = path.join(resolvedDir, fileName);
+  contractRequire(isSafePastedImagePath(filePath, resolvedDir), 'generated image path must be a safe private temp file');
+
+  await fs.writeFile(filePath, decoded.bytes, { flag: 'wx', mode: 0o600 });
+  const stat = await fs.lstat(filePath);
+  ensure(!stat.isSymbolicLink() && stat.isFile(), 'pasted image must be written as a regular file');
+  ensure(stat.size === decoded.bytes.length, 'written image size must match decoded byte count');
+  if (typeof process.getuid === 'function') {
+    ensure((stat.mode & 0o077) === 0, 'pasted image file must be private (0600)');
+  }
+  ensure(isSafePastedImagePath(filePath, resolvedDir), 'materialized image path must stay inside private temp dir');
+
+  await prunePastedImages(resolvedDir, { keepFileName: fileName });
+  return { path: filePath, mimeType: decoded.mimeType, bytes: decoded.bytes.length };
+}
+
 /** One styled cell as the view receives it. Omitted fields mean "the default". */
 interface CellPayload {
   text: string;
@@ -115,6 +484,10 @@ export class TerminalSession extends Abject {
   private outputChars = 0;
   private retained = '';
   private screenError?: string;
+  private bracketedPasteMode = false;
+  private modeScanTail = '';
+  private pastedImageCount = 0;
+  private lastPastedImagePath?: string;
 
   private stopping = false;
   private closed = false;
@@ -152,6 +525,7 @@ export class TerminalSession extends Abject {
             { name: 'read', description: 'For a program driving the session: every visible row as text, which rows the terminal soft-wrapped onto the next, how long the program has been quiet, and whether it has exited', parameters: [], returns: { kind: 'object', properties: {} } },
             { name: 'write', description: 'Send keyboard input exactly as typed (an escape-sequence string)', parameters: [{ name: 'text', type: { kind: 'primitive', primitive: 'string' }, description: 'Bytes to type' }], returns: { kind: 'object', properties: {} } },
             { name: 'paste', description: 'Paste text, bracketed when the program asked for it', parameters: [{ name: 'text', type: { kind: 'primitive', primitive: 'string' }, description: 'Text to paste' }], returns: { kind: 'object', properties: {} } },
+            { name: 'pasteImage', description: 'Save a pasted clipboard image to a private temporary file and paste its absolute path into the terminal, bracketed when the program asked for it', parameters: [{ name: 'image', type: { kind: 'primitive', primitive: 'string' }, description: 'Base64 image data URL (data:image/<type>;base64,...)' }, { name: 'name', type: { kind: 'primitive', primitive: 'string' }, description: 'Optional original filename hint', optional: true }, { name: 'mimeType', type: { kind: 'primitive', primitive: 'string' }, description: 'Optional MIME type; must match the data URL MIME type when provided', optional: true }], returns: { kind: 'object', properties: {} } },
             { name: 'resize', description: 'Resize the pty and the screen together (cols/rows come from the view\u2019s cell metrics)', parameters: [{ name: 'cols', type: { kind: 'primitive', primitive: 'number' }, description: 'Columns' }, { name: 'rows', type: { kind: 'primitive', primitive: 'number' }, description: 'Rows' }], returns: { kind: 'object', properties: {} } },
             { name: 'scroll', description: 'Scroll the viewport by a number of rows (negative scrolls up)', parameters: [{ name: 'delta', type: { kind: 'primitive', primitive: 'number' }, description: 'Rows to scroll' }], returns: { kind: 'object', properties: {} } },
             { name: 'readOutput', description: 'Read recently retained raw output using character offset and length (maximum 64 Ki characters)', parameters: [{ name: 'offset', type: { kind: 'primitive', primitive: 'number' }, description: 'Character offset into the retained tail', optional: true }, { name: 'length', type: { kind: 'primitive', primitive: 'number' }, description: 'Character count', optional: true }], returns: { kind: 'object', properties: {} } },
@@ -203,10 +577,16 @@ export class TerminalSession extends Abject {
       const { text } = msg.payload as { text?: string };
       if (typeof text !== 'string' || text.length === 0) return { success: false, error: 'nothing to paste' };
       if (this.closed || !this.proc) return { success: false, error: 'the shell has exited' };
-      // A program that asked for bracketed paste gets it, so a paste cannot be
-      // mistaken for typed keys by an editor or a shell prompt.
-      try { this.proc.write(`\x1b[200~${text}\x1b[201~`); } catch (err) { return { success: false, error: message(err) }; }
-      return { success: true };
+      // A program that asked for bracketed paste (DEC mode 2004) gets it, so a
+      // paste cannot be mistaken for typed keys by an editor or a shell prompt.
+      const payload = formatTerminalPaste(text, this.bracketedPasteMode);
+      try { this.proc.write(payload); } catch (err) { return { success: false, error: message(err) }; }
+      return { success: true, bracketed: this.bracketedPasteMode };
+    });
+    this.on('pasteImage', async (msg: AbjectMessage) => {
+      this.authorize(msg);
+      const payload = (msg.payload ?? {}) as PasteImagePayload;
+      return this.pasteImage(payload);
     });
     this.on('resize', (msg: AbjectMessage) => {
       this.authorize(msg);
@@ -286,6 +666,12 @@ export class TerminalSession extends Abject {
     proc.onData(data => {
       this.lastDataAt = Date.now();
       this.retain(data);
+      const modeUpdate = scanBracketedPasteMode(data, {
+        enabled: this.bracketedPasteMode,
+        tail: this.modeScanTail,
+      });
+      this.bracketedPasteMode = modeUpdate.enabled;
+      this.modeScanTail = modeUpdate.tail;
       // A failed write leaves the emulator unusable: later output is kept
       // (readOutput) but no longer drawn, and readers are told (screenError).
       if (!this.screenError) {
@@ -331,7 +717,36 @@ export class TerminalSession extends Abject {
     this.textCache = undefined;
     try { this.proc?.resize(nextCols, nextRows); } catch { /* exiting */ }
     try { this.term?.resize(nextCols, nextRows); } catch { /* disposed */ }
+    this.checkInvariants();
     this.changed('resize', { sessionId: this.id, cols: nextCols, rows: nextRows });
+  }
+
+  private async pasteImage(payload: PasteImagePayload): Promise<PasteImageResult> {
+    contractRequire(!this.closed && this.proc !== undefined, 'cannot paste image into a closed terminal session');
+    const decoded = decodePastedImage(payload);
+    const materialized = await materializePastedImage(decoded, payload.name);
+    if (this.closed || !this.proc) {
+      await fs.unlink(materialized.path).catch(() => { /* best effort cleanup for undelivered paste */ });
+      contractRequire(false, 'cannot paste image into a closed terminal session');
+    }
+    const bracketed = this.bracketedPasteMode;
+    const ptyInput = formatTerminalPaste(materialized.path, bracketed);
+    try {
+      this.proc.write(ptyInput);
+    } catch (err) {
+      return { success: false, path: materialized.path, error: message(err) };
+    }
+    this.pastedImageCount += 1;
+    this.lastPastedImagePath = materialized.path;
+    this.checkInvariants();
+    ensure(isSafePastedImagePath(materialized.path), 'delivered image path must remain a safe private temp file');
+    return {
+      success: true,
+      path: materialized.path,
+      mimeType: materialized.mimeType,
+      bytes: materialized.bytes,
+      bracketed,
+    };
   }
 
   private sessionStatus(): Record<string, unknown> {
@@ -349,6 +764,8 @@ export class TerminalSession extends Abject {
       idleMs: this.lastDataAt > 0 ? Date.now() - this.lastDataAt : undefined,
       outputChars: this.outputChars,
       retainedChars: this.retained.length,
+      bracketedPasteMode: this.bracketedPasteMode,
+      pastedImageCount: this.pastedImageCount,
       screenError: this.screenError,
     };
   }
@@ -518,8 +935,14 @@ export class TerminalSession extends Abject {
 
   protected override checkInvariants(): void {
     super.checkInvariants();
-    contractRequire(this.cols > 1 && this.rows > 1, 'a session always has a usable size');
-    contractRequire(this.retained.length <= MAX_RETAINED_CHARS, 'retained output stays bounded');
+    invariant(this.cols > 1 && this.rows > 1, 'a session always has a usable size');
+    invariant(this.retained.length <= MAX_RETAINED_CHARS, 'retained output stays bounded');
+    invariant(this.modeScanTail.length <= MAX_MODE_SCAN_TAIL, 'DEC private mode scan buffer stays bounded');
+    invariant(typeof this.bracketedPasteMode === 'boolean', 'bracketedPasteMode must be boolean');
+    invariant(this.pastedImageCount >= 0, 'pastedImageCount must be non-negative');
+    if (this.lastPastedImagePath !== undefined) {
+      invariant(isSafePastedImagePath(this.lastPastedImagePath), 'lastPastedImagePath must be a safe private temp file path');
+    }
   }
 }
 
