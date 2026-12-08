@@ -1,5 +1,22 @@
 [
   {
+    "version": "0.16.20",
+    "date": "2026-12-08",
+    "title": "Terminal tabs that behave",
+    "summary": "A small release focused on the built-in terminal: you can switch tabs from the keyboard, paste images into terminal sessions, and copy and paste between tabs reliably. Agents that read large files also stop getting stuck re-reading and compacting the same content.",
+    "highlights": [
+      "Switch terminal tabs with Ctrl+PageUp and Ctrl+PageDown; it wraps around at the ends, keeps keyboard focus on the terminal, and sends no stray keystrokes to the running program",
+      "Paste images straight into a terminal or tmux session with Ctrl+V, Cmd+V or Ctrl+Shift+V: the image is saved to a private temporary file (old ones are cleaned up) so command-line tools can use it",
+      "Pasting text or images uses bracketed paste only when the running program asks for it, so pasted text isn't mistaken for typed commands"
+    ],
+    "fixes": [
+      "Copy and paste between terminal tabs works again; it had failed when the clipboard returned plain text",
+      "Selecting text by dragging in either direction, or across wide characters such as emoji and CJK, now copies exactly what you selected",
+      "The terminal gets keyboard focus back after you open it, switch or close a tab, click the active tab, finish renaming a tab, or fail to open a new tab",
+      "Agents reading large files no longer get stuck in a read and compact loop: repeated reads of the same part replace the older copy, the oldest parts are trimmed first, and an edit clears the loop guidance"
+    ]
+  },
+  {
     "version": "0.16.19",
     "date": "2026-12-04",
     "title": "Many Terminals, Live Video and Math",
