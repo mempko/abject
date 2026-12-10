@@ -25,6 +25,7 @@ import { Abject } from '../core/abject.js';
 import { require as precondition, ensure, invariant } from '../core/contracts.js';
 import { request as createRequest } from '../core/message.js';
 import { Log } from '../core/timed-log.js';
+import { isOffline } from '../core/offline.js';
 import { randomToken, utf8ToBase64Url } from '../core/encoding.js';
 import {
   PeerId,
@@ -432,6 +433,12 @@ export class RemoteUIAccess extends Abject {
     // Listening again after a stop: accept connections once more.
     this.stopping = false;
     if (this.signalingClient) return;
+    // ABJECTS_OFFLINE: remote access may stay enabled as a setting, but no
+    // signaling client is made (and so no watchdog), so nothing dials out.
+    if (isOffline()) {
+      log.info('ABJECTS_OFFLINE is set: not connecting to signaling for remote UI');
+      return;
+    }
     if (!this.peerId || !this.signingPubJwk || !this.exchangePubJwk) return;
 
     const client = new SignalingClient();

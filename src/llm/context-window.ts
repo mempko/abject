@@ -14,6 +14,7 @@
 
 import { Log } from '../core/timed-log.js';
 import { fetchJsonWithTimeout } from './cli-model-discovery.js';
+import { isOffline } from '../core/offline.js';
 
 const log = new Log('CONTEXT-WINDOW');
 
@@ -102,6 +103,8 @@ function catalogKey(id: string): string {
 }
 
 async function loadCatalog(): Promise<Map<string, number>> {
+  // ABJECTS_OFFLINE: no catalog, quietly (not a failed load to warn about and retry).
+  if (isOffline()) return new Map();
   if (catalog && catalog.expiresAt > Date.now()) return catalog.windows;
   catalogLoad ??= (async () => {
     const windows = new Map<string, number>();

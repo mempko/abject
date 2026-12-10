@@ -309,6 +309,10 @@ settings close that:
   servers" checkbox under Network → Servers & Peers (or
   `PeerRegistry.setFixedSignaling` by message), applied to the servers listed
   there.
+- **No signaling at all.** `ABJECTS_OFFLINE=1` pins the list empty: the
+  instance connects to no signaling server, the remote UI included, and
+  ignores `ABJECTS_SIGNALING_URLS`. It also skips the public model-catalog
+  fetches, so a boot makes no outbound calls.
 - **Mesh admission.** Whisper accepts any registration, so anyone who knows
   the address can register, see the peer list, and try to connect.
   `ABJECTS_PEER_ADMISSION=allowlist` makes an instance refuse every peer not

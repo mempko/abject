@@ -22,6 +22,7 @@
 
 import { Log } from '../core/timed-log.js';
 import type { ModelInfo } from './provider.js';
+import { isOffline } from '../core/offline.js';
 
 const log = new Log('CLI-MODELS');
 
@@ -121,12 +122,19 @@ export async function discoverModels(
   }
 }
 
-/** GET a JSON document, giving up rather than hanging the caller. */
+/**
+ * GET a JSON document, giving up rather than hanging the caller.
+ *
+ * Every public catalog fetch in src/llm goes through here, so ABJECTS_OFFLINE
+ * is enforced here: it throws before any request, and callers fall back as
+ * they do when the network is down.
+ */
 export async function fetchJsonWithTimeout(
   url: string,
   headers: Record<string, string> = {},
 ): Promise<unknown> {
   const abort = new AbortController();
+  if (isOffline()) throw new Error(`ABJECTS_OFFLINE is set: not fetching ${url}`);
   const timer = setTimeout(() => abort.abort(), REQUEST_TIMEOUT_MS);
   try {
     const res = await fetch(url, { headers, signal: abort.signal });

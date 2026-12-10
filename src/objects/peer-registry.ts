@@ -15,6 +15,7 @@ import type { SignalingRelay } from '../network/signaling.js';
 import { PeerTransport, PeerTransportConfig } from '../network/peer-transport.js';
 import type { AuthenticatedSessionMetadata } from '../network/transport.js';
 import { Log } from '../core/timed-log.js';
+import { isOffline } from '../core/offline.js';
 
 const log = new Log('PeerRegistry');
 
@@ -522,7 +523,14 @@ export class PeerRegistry extends Abject {
 
     // Provisioning pins (a hosted image, an org member's machine): read once.
     const signalingUrls = envList('ABJECTS_SIGNALING_URLS');
-    if (signalingUrls.length > 0) {
+    if (isOffline()) {
+      // ABJECTS_OFFLINE: pinned to no servers, so every route to signaling
+      // (saved list, public default, gossip, contacts, explicit connects) is refused.
+      if (signalingUrls.length > 0) log.warn('ABJECTS_OFFLINE is set: ignoring ABJECTS_SIGNALING_URLS');
+      log.info('ABJECTS_OFFLINE is set: no signaling connections');
+      this.pinnedSignalingUrls = [];
+      this.fixedSignaling = true;
+    } else if (signalingUrls.length > 0) {
       const valid = signalingUrls.filter(isSignalingUrl);
       for (const bad of signalingUrls.filter(u => !isSignalingUrl(u))) {
         log.warn(`ABJECTS_SIGNALING_URLS: ignoring ${bad} (not a ws:// or wss:// URL)`);
@@ -1929,7 +1937,7 @@ export class PeerRegistry extends Abject {
 
   private async setFixedSignalingImpl(fixed: boolean): Promise<{ success: boolean; error?: string }> {
     if (!fixed && this.pinnedSignalingUrls) {
-      return { success: false, error: 'Signaling servers are fixed by ABJECTS_SIGNALING_URLS' };
+      return { success: false, error: `Signaling servers are fixed by ${isOffline() ? 'ABJECTS_OFFLINE' : 'ABJECTS_SIGNALING_URLS'}` };
     }
     this.fixedSignaling = fixed;
     await this.persistNetworkPolicy();

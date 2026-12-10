@@ -350,6 +350,10 @@ notices show `shown(text, isPrivate)`, which is `[private]` for private text.
   `redactHeaders`, `redactBodyText`) shared by HttpClient and ScriptableAbject
   so recorded HTTP exchanges and handler invocations apply the same rules
   before evidence leaves the caller.
+- **offline.ts**: `isOffline()`, true when `ABJECTS_OFFLINE` is `1`/`true`/
+  `yes`/`on`, read on every call. PeerRegistry and RemoteUIAccess make no
+  signaling connection and the public model-catalog fetches in `src/llm`
+  are skipped (#19).
 
 ### Host files, shell and sandboxed code
 
