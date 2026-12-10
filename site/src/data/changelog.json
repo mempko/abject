@@ -1,5 +1,22 @@
 [
   {
+    "version": "0.16.21",
+    "date": "2026-12-10",
+    "title": "Offline starts and replayable object history",
+    "summary": "Abject can now start without touching the network, and it begins recording how your objects are actually used so that later changes can be checked against real behavior. Object creation is also more reliable in a few places where drafts used to go missing or get cut short.",
+    "highlights": [
+      "Offline mode: set ABJECTS_OFFLINE=1 and Abject skips its startup network calls, so it boots cleanly with no connection.",
+      "Objects you create now have their handler invocations recorded, which gives replay the evidence it needs to check a change against real use.",
+      "Recording is deliberately conservative: an invocation is kept only when its calls are unambiguously its own and replay can use it; self-addressed requests and a source's overrides of system verbs are left out.",
+      "The agy provider now defaults its tiers to Gemini 4 Neon, then Hydrogen, and never routes to Argon."
+    ],
+    "fixes": [
+      "An investigate loop that staged a draft but never deployed it now completes, so the object you asked for actually ships.",
+      "Generated code is no longer cut short when a code fence appears mid-line: a fenced block ends only at a fence alone on its own line.",
+      "Objects drafted by the LLM are now told to persist this.data with saveData(), so their state is saved."
+    ]
+  },
+  {
     "version": "0.16.20",
     "date": "2026-12-08",
     "title": "Terminal tabs that behave",
