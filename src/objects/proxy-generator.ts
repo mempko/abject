@@ -20,6 +20,7 @@ import { Log } from '../core/timed-log.js';
 const log = new Log('PROXY-GEN');
 import { IntrospectResult } from '../core/introspect.js';
 import { ScriptableAbject } from './scriptable-abject.js';
+import { extractFencedBlock } from './fenced-block.js';
 import { systemMessage, userMessage, LLMMessage, LLMCompletionResult, LLMCompletionOptions } from '../llm/provider.js';
 
 const PROXY_GENERATOR_INTERFACE = 'abjects:proxy-generator';
@@ -385,11 +386,10 @@ RULES:
    * Parse code from LLM response.
    */
   private parseCodeResponse(content: string): string | undefined {
-    let match = content.match(/```(?:javascript|js)\s*([\s\S]*?)\s*```/);
-    if (!match) {
-      match = content.match(/```\s*([\s\S]*?)\s*```/);
-    }
-    return match?.[1];
+    // A block ends only at a closing fence alone on its line, so a ``` inside
+    // the code does not cut it (issue #39).
+    const body = extractFencedBlock(content, { languages: ['javascript', 'js'] }) ?? extractFencedBlock(content);
+    return body?.trim();
   }
 
   /**

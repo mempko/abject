@@ -37,6 +37,7 @@ import { choiceOf, noulOf, type DecisionQuestion } from '../llm/decision.js';
 import { criterion, instruction } from '../core/decision-questions.js';
 import { plannedStepBudget } from '../core/step-budget.js';
 import * as acorn from 'acorn';
+import { extractFencedBlock, parsesAsJson } from './fenced-block.js';
 
 const log = new Log('OBJECT-CREATOR');
 
@@ -1662,8 +1663,8 @@ When invited to a Sprint Plan, describe the concrete authoring or modification I
     }
 
     if (kind === 'manifest') {
-      const manifestMatch = raw.match(/```json\s*([\s\S]*?)```/);
-      const jsonStr = manifestMatch ? manifestMatch[1].trim() : raw.trim();
+      const manifestBlock = extractFencedBlock(raw, { languages: ['json'], accept: parsesAsJson });
+      const jsonStr = (manifestBlock ?? raw).trim();
       try {
         const parsed = JSON.parse(jsonStr) as { manifest?: AbjectManifest; usedObjects?: string[] };
         const manifest = parsed.manifest ?? (parsed as unknown as AbjectManifest);
@@ -1682,8 +1683,20 @@ When invited to a Sprint Plan, describe the concrete authoring or modification I
     }
 
     // source kind
-    const codeMatch = raw.match(/```(?:javascript|js)\s*([\s\S]*?)```/);
-    const code = codeMatch ? codeMatch[1].trim() : raw.trim();
+    // End only at a closing fence alone on its line, preferring the first one
+    // that leaves a source that parses: the code may hold ``` itself (issue #39).
+    const codeBlock = extractFencedBlock(raw, {
+      languages: ['javascript', 'js'],
+      accept: body => {
+        try {
+          acorn.parse(body, { ecmaVersion: 'latest' });
+          return true;
+        } catch {
+          return false;
+        }
+      },
+    });
+    const code = (codeBlock ?? raw).trim();
     if (!code) return { ok: false, summary: 'draft_via_llm source: empty', error: 'no code block in LLM response' };
     state.draftSource = code;
     return this.finishEdit(state, action, batchRemaining, `draft_via_llm source: ${code.split('\n').length} lines`);
@@ -1917,8 +1930,7 @@ When invited to a Sprint Plan, describe the concrete authoring or modification I
     if (/^VERIFIED\b/.test(raw)) {
       result = { verified: true, issues: [], questions: [] };
     } else {
-      const jsonMatch = raw.match(/```json\s*([\s\S]*?)```/);
-      const jsonStr = jsonMatch ? jsonMatch[1] : raw;
+      const jsonStr = extractFencedBlock(raw, { languages: ['json'], accept: parsesAsJson }) ?? raw;
       try {
         const parsed = JSON.parse(jsonStr) as { issues?: SemanticReviewResult['issues']; questions?: SemanticReviewResult['questions'] };
         const issues = Array.isArray(parsed.issues) ? parsed.issues : [];
@@ -2333,8 +2345,7 @@ ${source}
       log.warn(`describeHandlers: LLM call failed: ${err instanceof Error ? err.message : String(err)}`);
       return [];
     }
-    const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/);
-    const text = fenced ? fenced[1] : raw;
+    const text = extractFencedBlock(raw, { languages: ['json'], allowBare: true, accept: parsesAsJson }) ?? raw;
     let parsed: unknown;
     try { parsed = JSON.parse(text); } catch { log.warn('describeHandlers: unparseable LLM output'); return []; }
     if (!Array.isArray(parsed)) return [];
