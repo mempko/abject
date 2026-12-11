@@ -23,6 +23,8 @@ import {
   extractSelectionText,
   normalizeSelection,
   scanMouseMode,
+  scanCursorKeyMode,
+  partialModeTail,
   type TerminalScreen,
   type FrameOptions,
 } from './terminal-view.js';
@@ -302,13 +304,61 @@ test('keys encode to the bytes a terminal program expects', () => {
   assert.equal(encodeKey('ArrowUp', 'ArrowUp'), '\x1b[A');
   assert.equal(encodeKey('ArrowLeft', 'ArrowLeft', { ctrl: true }), '\x1b[1;5D');
   assert.equal(encodeKey('Delete', 'Delete'), '\x1b[3~');
-  assert.equal(encodeKey('F1', 'F1'), '\x1b[11~');
+  assert.equal(encodeKey('F1', 'F1'), '\x1bOP', 'F1-F4 are SS3 as in xterm and GNOME Terminal');
   assert.equal(encodeKey('a', 'KeyA'), 'a');
   assert.equal(encodeKey('a', 'KeyA', { ctrl: true }), '\x01');
   assert.equal(encodeKey('c', 'KeyC', { ctrl: true }), '\x03');
   assert.equal(encodeKey('x', 'KeyX', { alt: true }), '\x1bx');
   // A bare modifier produces nothing, so the caller drops it rather than guessing.
   assert.equal(encodeKey('Shift', 'ShiftLeft', { shift: true }), null);
+});
+
+test('cursor keys follow the application cursor mode the program asked for', () => {
+  const app = { applicationCursor: true };
+  assert.equal(encodeKey('ArrowUp', 'ArrowUp', {}, app), '\x1bOA', 'htop and less read SS3 arrows after smkx');
+  assert.equal(encodeKey('ArrowDown', 'ArrowDown', {}, app), '\x1bOB');
+  assert.equal(encodeKey('ArrowRight', 'ArrowRight', {}, app), '\x1bOC');
+  assert.equal(encodeKey('ArrowLeft', 'ArrowLeft', {}, app), '\x1bOD');
+  assert.equal(encodeKey('Home', 'Home', {}, app), '\x1bOH');
+  assert.equal(encodeKey('End', 'End', {}, app), '\x1bOF');
+  assert.equal(encodeKey('ArrowUp', 'ArrowUp', { ctrl: true }, app), '\x1b[1;5A', 'a modified cursor key stays CSI');
+  assert.equal(encodeKey('ArrowUp', 'ArrowUp', {}, { applicationCursor: false }), '\x1b[A', 'normal mode stays CSI');
+  assert.equal(encodeKey('End', 'End'), '\x1b[F');
+  assert.equal(encodeKey('PageDown', 'PageDown', {}, app), '\x1b[6~', 'paging keys do not depend on the mode');
+});
+
+test('function and modified keys match xterm and GNOME Terminal', () => {
+  assert.equal(encodeKey('F2', 'F2'), '\x1bOQ');
+  assert.equal(encodeKey('F4', 'F4'), '\x1bOS');
+  assert.equal(encodeKey('F1', 'F1', { shift: true }), '\x1b[1;2P');
+  assert.equal(encodeKey('F5', 'F5'), '\x1b[15~');
+  assert.equal(encodeKey('F10', 'F10'), '\x1b[21~');
+  assert.equal(encodeKey('F12', 'F12', { ctrl: true }), '\x1b[24;5~');
+  assert.equal(encodeKey('Backspace', 'Backspace', { ctrl: true }), '\x08');
+  assert.equal(encodeKey('Backspace', 'Backspace', { alt: true }), '\x1b\x7f', 'Alt+Backspace deletes a word in readline');
+  assert.equal(encodeKey('Escape', 'Escape', { alt: true }), '\x1b\x1b');
+  assert.equal(encodeKey('c', 'KeyC', { ctrl: true, alt: true }), '\x1b\x03', 'Ctrl+Alt folds then prefixes ESC');
+  assert.equal(encodeKey('/', 'Slash', { ctrl: true }), '\x1f');
+  assert.equal(encodeKey(' ', 'Space', { ctrl: true }), '\x00');
+  assert.equal(encodeKey('2', 'Digit2', { ctrl: true }), '\x00');
+  assert.equal(encodeKey('[', 'BracketLeft', { ctrl: true }), '\x1b');
+  assert.equal(encodeKey('\u0441', 'KeyC', { ctrl: true }), '\x03', 'a non-Latin layout uses the physical key');
+  assert.equal(encodeKey('\u{1F600}', 'Unidentified'), '\u{1F600}', 'an astral character is text');
+});
+
+test('application cursor mode is read from the program output', () => {
+  assert.equal(scanCursorKeyMode(false, '\x1b[?1h\x1b='), true, 'smkx turns it on');
+  assert.equal(scanCursorKeyMode(true, '\x1b[?1l\x1b>'), false, 'rmkx turns it off');
+  assert.equal(scanCursorKeyMode(false, '\x1b[?1049h\x1b[?1000h'), false, 'other private modes leave it alone');
+  assert.equal(scanCursorKeyMode(true, '\x1b[?1049l'), true);
+  assert.equal(scanCursorKeyMode(false, '\x1b[?12;1h'), true, 'a multi-parameter set counts');
+  assert.equal(scanCursorKeyMode(true, '\x1bc'), false, 'a full reset returns to normal mode');
+  assert.equal(scanCursorKeyMode(true, '\x1b[!p'), false, 'a soft reset returns to normal mode');
+
+  assert.equal(partialModeTail('abc\x1b[?1'), 4, 'a cut sequence is left for the next read');
+  assert.equal(partialModeTail('abc\x1b'), 1);
+  assert.equal(partialModeTail('abc\x1b[?1h'), 0, 'a whole sequence leaves nothing');
+  assert.equal(partialModeTail('plain'), 0);
 });
 
 test('mouse reporting follows the program and encodes as SGR reports', () => {

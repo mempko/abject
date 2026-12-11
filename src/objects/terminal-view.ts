@@ -405,8 +405,44 @@ function csiTilde(number: number, mods: KeyModifiers): string {
   return param > 1 ? `\x1b[${number};${param}~` : `\x1b[${number}~`;
 }
 
+/** F1-F4 are SS3 P..S in xterm and GNOME Terminal (terminfo kf1=\EOP); the rest are CSI ~. */
+const SS3_FUNCTION_KEYS: Readonly<Record<string, string>> = { F1: 'P', F2: 'Q', F3: 'R', F4: 'S' };
+
+/** Modes the running program switched on that change what a key sends. */
+export interface KeyModes {
+  /**
+   * DECCKM (DEC private mode 1): cursor keys send SS3 (ESC O A). ncurses
+   * programs such as htop, less and vim ask for it with smkx, and xterm's
+   * terminfo then lists the arrows only in that form.
+   */
+  applicationCursor?: boolean;
+}
+
+/** Keys whose bytes depend on the application cursor mode. */
+const CURSOR_KEYS: ReadonlySet<string> = new Set(['ArrowUp', 'ArrowDown', 'ArrowRight', 'ArrowLeft', 'Home', 'End']);
+
+/** A cursor key: SS3 in application cursor mode when unmodified, CSI otherwise (xterm's rule). */
+function cursorKey(final: string, mods: KeyModifiers, modes: KeyModes): string {
+  if (modes.applicationCursor && modifierParam(mods) === 1) return '\x1bO' + final;
+  return csi(final, mods);
+}
+
+/** Control folded onto characters outside @.._ the way xterm and VTE fold them. */
+const CTRL_EXTRA: Readonly<Record<string, string>> = {
+  ' ': '\x00', '2': '\x00', '3': '\x1b', '4': '\x1c', '5': '\x1d', '6': '\x1e', '7': '\x1f', '8': '\x7f',
+  '/': '\x1f', '?': '\x7f',
+};
+
+/** The C0 byte Control makes of one character, or null when it makes none. */
+function ctrlFold(ch: string): string | null {
+  if (ch.length !== 1) return null;
+  const at = ch.toUpperCase().charCodeAt(0);
+  if (at >= 64 && at <= 95) return String.fromCharCode(at - 64);
+  return CTRL_EXTRA[ch] ?? null;
+}
+
 const FUNCTION_KEYS: Readonly<Record<string, number>> = {
-  F1: 11, F2: 12, F3: 13, F4: 14, F5: 15, F6: 17, F7: 18, F8: 19, F9: 20, F10: 21, F11: 23, F12: 24,
+  F5: 15, F6: 17, F7: 18, F8: 19, F9: 20, F10: 21, F11: 23, F12: 24,
 };
 
 /**
@@ -415,20 +451,25 @@ const FUNCTION_KEYS: Readonly<Record<string, number>> = {
  * Returns null for keys that produce nothing (bare modifiers, composition
  * keys) so the caller can drop them without guessing.
  */
-export function encodeKey(key: string | undefined, code: string | undefined, mods: KeyModifiers = {}): string | null {
+export function encodeKey(
+  key: string | undefined,
+  code: string | undefined,
+  mods: KeyModifiers = {},
+  modes: KeyModes = {},
+): string | null {
   if (!key) return null;
 
   switch (key) {
     case 'Enter': return mods.alt ? '\x1b\r' : '\r';
     case 'Tab': return mods.shift ? '\x1b[Z' : '\t';
-    case 'Backspace': return '\x7f';
-    case 'Escape': return '\x1b';
-    case 'ArrowUp': return csi('A', mods);
-    case 'ArrowDown': return csi('B', mods);
-    case 'ArrowRight': return csi('C', mods);
-    case 'ArrowLeft': return csi('D', mods);
-    case 'Home': return csi('H', mods);
-    case 'End': return csi('F', mods);
+    case 'Backspace': return (mods.alt ? '\x1b' : '') + (mods.ctrl ? '\x08' : '\x7f');
+    case 'Escape': return mods.alt ? '\x1b\x1b' : '\x1b';
+    case 'ArrowUp': return cursorKey('A', mods, modes);
+    case 'ArrowDown': return cursorKey('B', mods, modes);
+    case 'ArrowRight': return cursorKey('C', mods, modes);
+    case 'ArrowLeft': return cursorKey('D', mods, modes);
+    case 'Home': return cursorKey('H', mods, modes);
+    case 'End': return cursorKey('F', mods, modes);
     case 'Insert': return csiTilde(2, mods);
     case 'Delete': return csiTilde(3, mods);
     case 'PageUp': return csiTilde(5, mods);
@@ -437,22 +478,23 @@ export function encodeKey(key: string | undefined, code: string | undefined, mod
     default: break;
   }
 
+  const ss3 = SS3_FUNCTION_KEYS[key];
+  if (ss3 !== undefined) {
+    const param = modifierParam(mods);
+    return param > 1 ? '\x1b[1;' + param + ss3 : '\x1bO' + ss3;
+  }
   const fn = FUNCTION_KEYS[key];
   if (fn !== undefined) return csiTilde(fn, mods);
 
   // A single character is text. Control folds it into C0; alt prefixes ESC.
-  if (key.length === 1) {
+  // One character (an astral one counts as one) is text.
+  if ([...key].length === 1) {
+    const prefix = mods.alt ? '\x1b' : '';
     if (mods.ctrl) {
-      const upper = key.toUpperCase();
-      const at = upper.charCodeAt(0);
-      if (at >= 64 && at <= 95) return String.fromCharCode(at - 64);
-      if (key === ' ') return '\x00';
-      if (key === '[') return '\x1b';
-      if (key === '\\') return '\x1c';
-      if (key === ']') return '\x1d';
-      if (key === '^') return '\x1e';
-      if (key === '_') return '\x1f';
-      return null;
+      // On a non-Latin layout the physical key decides, as in GNOME Terminal.
+      const physical = code && /^Key[A-Z]$/.test(code) ? code[3] : '';
+      const folded = ctrlFold(key) ?? ctrlFold(physical);
+      return folded === null ? null : prefix + folded;
     }
     return mods.alt ? `\x1b${key}` : key;
   }
@@ -480,6 +522,31 @@ export function scanMouseMode(current: boolean, text: string): boolean {
   let match: RegExpExecArray | null;
   while ((match = re.exec(text)) !== null) mode = match[2] === 'h';
   return mode;
+}
+
+/**
+ * Track DECCKM (DEC private mode 1, application cursor keys) from the
+ * program's output. A full or soft reset (ESC c, ESC [ ! p) returns to
+ * normal mode; other private modes leave it alone.
+ */
+export function scanCursorKeyMode(current: boolean, text: string): boolean {
+  const re = /\x1bc|\x1b\[!p|\x1b\[\?([0-9;]+)([hl])/g;
+  let mode = current;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    if (match[1] === undefined) { mode = false; continue; }
+    if (match[1].split(';').includes('1')) mode = match[2] === 'h';
+  }
+  return mode;
+}
+
+/**
+ * How many characters at the end of a read may begin a mode sequence that the
+ * next read finishes; the scan leaves them for that read to see whole.
+ */
+export function partialModeTail(text: string): number {
+  const match = /\x1b(?:\[(?:!|\?[0-9;]*)?)?$/.exec(text);
+  return match ? match[0].length : 0;
 }
 
 /** An SGR mouse report (1006 mode), the encoding every modern TUI understands. */
@@ -571,7 +638,7 @@ interface TerminalWindowState {
   /** The emulator revision drawn per tab, so an unchanged session costs no draw. */
   revisions: Map<string, number>;
   /** Mouse-mode tracking is per session: each program asks for itself. */
-  mouse: Map<string, { tracking: boolean; offset: number }>;
+  mouse: Map<string, { tracking: boolean; appCursor: boolean; offset: number }>;
 
   shellCwd?: string;
 
@@ -1621,6 +1688,12 @@ export class TerminalView extends Abject {
     return win.mouse.get(sessionId)?.tracking ?? false;
   }
 
+  /** The key modes the window's shown program asked for. */
+  private keyModesFor(win: TerminalWindowState): KeyModes {
+    const tab = activeTab(win.tabs);
+    return { applicationCursor: tab ? (win.mouse.get(tab.sessionId)?.appCursor ?? false) : false };
+  }
+
   /**
    * Read one window's shown session's screen and, when it really changed, repaint it.
    *
@@ -1737,7 +1810,10 @@ export class TerminalView extends Abject {
     if (mods.ctrl && mods.shift && (key === 'N' || key === 'n')) { await this.newWindow(win.shellCwd); return; }
     if (mods.ctrl && mods.shift && (key === 'W' || key === 'w')) { await this.closeTab(win.tabs.activeId ?? undefined, win.windowId); return; }
 
-    const bytes = encodeKey(payload.key, payload.code, mods);
+    // A cursor key's bytes depend on the mode the program set, which may have
+    // arrived since the last repaint: catch up before encoding it.
+    if (CURSOR_KEYS.has(key)) await this.refreshMouseMode(win);
+    const bytes = encodeKey(payload.key, payload.code, mods, this.keyModesFor(win));
     if (bytes === null || bytes.length === 0) return;
     await this.type(win, bytes);
   }
@@ -1926,15 +2002,19 @@ export class TerminalView extends Abject {
   private async refreshMouseMode(win: TerminalWindowState): Promise<void> {
     const tab = activeTab(win.tabs);
     if (!tab) return;
-    const state = win.mouse.get(tab.sessionId) ?? { tracking: false, offset: 0 };
+    const state = win.mouse.get(tab.sessionId) ?? { tracking: false, appCursor: false, offset: 0 };
     try {
       const reply = await this.request<{ text: string; nextOffset: number }>(
         request(this.id, tab.sessionId as AbjectId, 'readOutput', { offset: state.offset, length: MOUSE_SCAN_CHARS }),
       );
       if (!reply.text || reply.text.length === 0) { win.mouse.set(tab.sessionId, state); return; }
+      // A sequence cut by the read's end is left for the next read to see whole.
+      const tail = partialModeTail(reply.text);
+      const seen = reply.text.slice(0, reply.text.length - tail);
       win.mouse.set(tab.sessionId, {
-        tracking: scanMouseMode(state.tracking, reply.text),
-        offset: reply.nextOffset,
+        tracking: scanMouseMode(state.tracking, seen),
+        appCursor: scanCursorKeyMode(state.appCursor, seen),
+        offset: reply.nextOffset - tail,
       });
     } catch { /* the session may be gone; the next frame will find out */ }
   }
