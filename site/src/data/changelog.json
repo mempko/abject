@@ -1,5 +1,15 @@
 [
   {
+    "version": "0.16.22",
+    "date": "2026-12-13",
+    "title": "Arrow keys that work in terminal apps",
+    "summary": "A small release that fixes how the built-in terminal sends cursor and navigation keys, so full-screen programs like editors and pagers respond correctly.",
+    "highlights": [],
+    "fixes": [
+      "Terminal: arrow keys now follow application cursor-key mode and other keys send standard xterm sequences, so programs such as vim, less and htop read them correctly."
+    ]
+  },
+  {
     "version": "0.16.21",
     "date": "2026-12-10",
     "title": "Offline starts and replayable object history",
