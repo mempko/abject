@@ -8,6 +8,7 @@
  * backbuffer is transparent so the abyss background shows through.
  */
 
+import { DepthTracker } from './depth-tracker.js';
 import { require } from '../../core/contracts.js';
 import { Mat4, mat3NormalMatrix } from './math.js';
 import { Geometry } from './primitives.js';
@@ -344,6 +345,8 @@ function linear3(c: [number, number, number], scale = 1): [number, number, numbe
 export class GlRenderer {
   readonly canvas: HTMLCanvasElement;
   private gl: WebGL2RenderingContext;
+  /** Which framebuffers hold depth since their last clear (clearDepth skips a clear that would change nothing). */
+  private depth!: DepthTracker;
   private programs = new Map<string, ProgramInfo>();
   private quadVao!: WebGLVertexArrayObject;
   private overlayVao!: WebGLVertexArrayObject;
@@ -393,6 +396,7 @@ export class GlRenderer {
       ?? canvas.getContext('webgl2', { ...attrs, antialias: false });
     require(gl !== null, 'Failed to get WebGL2 context');
     this.gl = gl!;
+    this.depth = new DepthTracker(this.gl).install();
 
     canvas.addEventListener('webglcontextlost', (e) => {
       e.preventDefault();
@@ -400,6 +404,7 @@ export class GlRenderer {
     });
     canvas.addEventListener('webglcontextrestored', () => {
       this.contextLost = false;
+      this.depth.reset();
       this.programs.clear();
       this.programErrors.clear();   // recompile fresh against the restored context
       this.meshVaos = new WeakMap();
@@ -651,9 +656,12 @@ void main() { fragColor = vec4(1.0); }`,
   }
 
   /** Clear just the depth buffer (scissor must be off). Gives a fresh depth
-   * range so a later pass (e.g. non-occluded overlay meshes) sits on top. */
+   * range so a later pass (e.g. non-occluded overlay meshes) sits on top.
+   * Skipped when nothing has written depth since the last clear: most
+   * windows have no 3D content, and each clear is a full-screen pass. */
   clearDepth(): void {
     this.gl.disable(this.gl.SCISSOR_TEST);
+    if (!this.depth.dirty) return;
     this.gl.clear(this.gl.DEPTH_BUFFER_BIT);
   }
 
