@@ -202,7 +202,7 @@ export class ChatWindow extends Abject {
   /** A question's row of answer buttons, by message id, while it waits for an answer. */
   private choiceRows = new Map<string, AbjectId>();
   /** Each answer button: the question it answers and the words it sends. */
-  private choiceButtons = new Map<AbjectId, { messageId: string; text: string }>();
+  private choiceButtons = new Map<AbjectId, { messageId: string; text: string; questionId?: string; decline?: boolean }>();
   /** Card slots in the log, with the card object each shows and its current height. */
   private cardSlots = new Map<AbjectId, { typeId: string; height: number }>();
   /** "Pin to desktop" links, by the card each pins. */
@@ -500,7 +500,12 @@ export class ChatWindow extends Abject {
       // A tap on one of a question's answers sends it, as if typed.
       const choice = aspect === 'click' ? this.choiceButtons.get(fromId) : undefined;
       if (choice) {
-        await this.sendToChat({ message: choice.text });
+        if (choice.questionId) {
+          // An agent's question: the tap is its answer, Decline its Cancel.
+          await this.answerQuestion(choice.questionId, choice.decline ? { decline: true } : { value: choice.text });
+        } else {
+          await this.sendToChat({ message: choice.text });
+        }
         await this.render(() => this.retireChoices(choice.messageId));
         return;
       }
@@ -943,7 +948,9 @@ export class ChatWindow extends Abject {
     await this.appendBubble(m.role, m.sender, m.text, m.markdown, m.at > 0 ? m.at : undefined, live);
     if (m.id) await this.addForkControl(m.id, m.role);
     if (m.card?.typeId) await this.addCardSlot(m.card.typeId);
-    if (m.id && m.choices && m.choices.length > 0 && !m.answered) await this.addChoices(m.id, m.choices, live);
+    if (m.id && !m.answered && (m.questionId || (m.choices && m.choices.length > 0))) {
+      await this.addChoices(m.id, m.choices ?? [], live, m.questionId);
+    }
     await this.keepActivityLast();
   }
 
@@ -1061,16 +1068,24 @@ export class ChatWindow extends Abject {
     } catch { /* it cannot be shown */ }
   }
 
-  /** The answers a question offers, as buttons under it; a tap sends that answer. */
-  private async addChoices(messageId: string, choices: string[], animate = false): Promise<void> {
-    precondition(choices.length > 0, 'a choice row needs choices');
+  /** The last button under an agent's question: no answer, as its dialog's Cancel was. */
+  private static readonly DECLINE_LABEL = 'Decline';
+
+  /**
+   * The answers a question offers, as buttons under it; a tap sends that
+   * answer. An agent's question (`questionId`) also offers Decline, and its
+   * taps answer that question rather than send words.
+   */
+  private async addChoices(messageId: string, choices: string[], animate = false, questionId?: string): Promise<void> {
+    const labels = questionId ? [...choices, ChatWindow.DECLINE_LABEL] : choices;
+    precondition(labels.length > 0, 'a choice row needs choices');
     if (!this.messageLogId || !this.windowId || this.choiceRows.has(messageId)) return;
     const space = this.theme.tokens.space;
     const rowId = await this.request<AbjectId>(request(this.id, this.widgetManagerId!, 'createDetachedHBox', {
       windowId: this.windowId, spacing: space.md, margins: { top: space.xs, right: 0, bottom: space.xs, left: 0 },
     }));
     const { widgetIds } = await this.request<{ widgetIds: AbjectId[] }>(request(this.id, this.widgetManagerId!, 'create', {
-      specs: choices.map(text => ({
+      specs: labels.map(text => ({
         type: 'button', windowId: this.windowId, text,
         style: {
           background: this.theme.buttonBg, borderColor: this.theme.statusWarning, color: this.theme.textPrimary, fontSize: 14,
@@ -1079,12 +1094,15 @@ export class ChatWindow extends Abject {
       })),
     }));
     for (let i = 0; i < widgetIds.length; i++) {
-      this.choiceButtons.set(widgetIds[i], { messageId, text: choices[i] });
+      this.choiceButtons.set(widgetIds[i], {
+        messageId, text: labels[i],
+        ...(questionId ? { questionId, decline: i === choices.length } : {}),
+      });
       this.send(request(this.id, widgetIds[i], 'addDependent', {}));
       await this.request(request(this.id, rowId, 'addLayoutChild', {
         widgetId: widgetIds[i],
         sizePolicy: { vertical: 'fixed', horizontal: 'fixed' },
-        preferredSize: { width: ChatWindow.choiceWidth(choices[i]), height: CHOICE_HEIGHT },
+        preferredSize: { width: ChatWindow.choiceWidth(labels[i]), height: CHOICE_HEIGHT },
       }));
     }
     await this.request(request(this.id, this.messageLogId, 'addLayoutChild', {
@@ -1113,6 +1131,16 @@ export class ChatWindow extends Abject {
     }
     await this.detachLabel(rowId);
     await this.refreshPlaceholder();
+  }
+
+  /** Answer an agent's question shown in the conversation, or decline it. */
+  private async answerQuestion(dialogId: string, answer: { value?: string; decline?: boolean }): Promise<void> {
+    try {
+      const ok = await this.request<boolean>(request(this.id, this.chatId, 'answerQuestion', { dialogId, ...answer }), 30_000);
+      if (!ok) this.playEffect('shake');
+    } catch {
+      this.playEffect('shake');
+    }
   }
 
   /** The input's placeholder says what typing does right now. */

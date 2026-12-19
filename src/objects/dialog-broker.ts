@@ -18,6 +18,12 @@
  *   - a RESPONDER is a remote surface, such as the terminal gateway. It is
  *     told of every dialog as it opens and closes, can list the open ones, and
  *     can answer any of them.
+ *   - a CONVERSATION (a built-in Chat) shows a goal's typed question as a
+ *     card among its messages. Chats join after the seal, since they open and
+ *     close with their windows. A question that names its goal is offered to
+ *     them first; the chat following that goal takes it, and only that chat
+ *     may answer it. No window draws a question a chat took; one no chat
+ *     takes, or that a chat lets go of, goes to the presenter as before.
  *
  * Both sets are registered by the bootstrap and then sealed before any
  * workspace (and so any user abject) exists. Nothing else can answer a dialog:
@@ -28,7 +34,8 @@
 
 import { AbjectId, AbjectMessage, InterfaceId } from '../core/types.js';
 import { Abject, DEFERRED_REPLY } from '../core/abject.js';
-import { event } from '../core/message.js';
+import { event, request } from '../core/message.js';
+import { cleanChoices } from '../core/choices.js';
 import { require as precondition, invariant } from '../core/contracts.js';
 import { Log } from '../core/timed-log.js';
 
@@ -40,6 +47,9 @@ export const DIALOG_BROKER_ID = 'abjects:dialog-broker' as AbjectId;
 
 export type DialogKind = 'confirm' | 'prompt' | 'options';
 export const DIALOG_KINDS: readonly DialogKind[] = ['confirm', 'prompt', 'options'];
+
+/** How long a conversation has to say whether it takes a question. */
+const CHAT_OFFER_MS = 5_000;
 
 export interface DialogOption {
   id: string;
@@ -76,6 +86,10 @@ export interface DialogSpec {
   taskId?: string;
   /** What the question is about ('permission', 'confirm', ...), for presenters and terminals. */
   topic?: string;
+  /** prompt: the goal the question comes from, so the conversation following it can show it. */
+  goalId?: string;
+  /** prompt: short answers the person can tap instead of typing. */
+  choices?: string[];
   /**
    * confirm/prompt: a card shown with the question (a kept object that draws
    * itself, the AbjectStore that keeps it, and what it says as plain text for
@@ -105,7 +119,7 @@ export interface DialogAnswer {
   value?: string;
   option?: string;
   /** Which kind of surface answered: a desktop presenter or a remote responder. */
-  via?: 'presenter' | 'responder';
+  via?: 'presenter' | 'responder' | 'chat';
 }
 
 interface PendingDialog {
@@ -132,6 +146,12 @@ export class DialogBroker extends Abject {
   /** Presenter id -> the dialog it is showing now. One at a time per presenter. */
   private presenting = new Map<AbjectId, string>();
   private counter = 0;
+  /** Conversations (built-in Chats) that can show a goal's question instead of a dialog window. */
+  private chats = new Set<AbjectId>();
+  /** Dialog id -> the conversation showing it: it answers there and no window draws it. */
+  private claimed = new Map<string, AbjectId>();
+  /** Dialogs being offered to conversations; no window takes them until that settles. */
+  private offering = new Set<string>();
 
   constructor() {
     super({
@@ -157,6 +177,8 @@ export class DialogBroker extends Abject {
                 { name: 'summary', type: { kind: 'primitive', primitive: 'string' }, description: 'options: what the resource does in everyday words, shown before it', optional: true },
                 { name: 'resource', type: { kind: 'primitive', primitive: 'string' }, description: 'options: what is being decided on', optional: true },
                 { name: 'taskId', type: { kind: 'primitive', primitive: 'string' }, description: 'Task the question belongs to', optional: true },
+                { name: 'goalId', type: { kind: 'primitive', primitive: 'string' }, description: 'prompt: the goal asking, so the conversation following it shows the question as a card', optional: true },
+                { name: 'choices', type: { kind: 'array', elementType: { kind: 'primitive', primitive: 'string' } }, description: 'prompt: two to four short answers the person can tap', optional: true },
               ],
               returns: { kind: 'object', properties: {
                 answered: { kind: 'primitive', primitive: 'boolean' },
@@ -186,6 +208,26 @@ export class DialogBroker extends Abject {
               returns: { kind: 'primitive', primitive: 'boolean' },
             },
             {
+              name: 'watchQuestions',
+              description: 'A conversation (built-in Chat) asks to be offered typed questions from goals; it shows each it takes as a card and may then answer it.',
+              parameters: [],
+              returns: { kind: 'primitive', primitive: 'boolean' },
+            },
+            {
+              name: 'unwatchQuestions',
+              description: 'A conversation is closing: questions it was showing go to the dialog windows.',
+              parameters: [],
+              returns: { kind: 'primitive', primitive: 'boolean' },
+            },
+            {
+              name: 'releaseQuestion',
+              description: 'A conversation lets go of a question it took; a dialog window shows it instead.',
+              parameters: [
+                { name: 'dialogId', type: { kind: 'primitive', primitive: 'string' }, description: 'Dialog id' },
+              ],
+              returns: { kind: 'primitive', primitive: 'boolean' },
+            },
+            {
               name: 'listOpen',
               description: 'Every open dialog, oldest first. Registered surfaces only.',
               parameters: [],
@@ -206,6 +248,7 @@ export class DialogBroker extends Abject {
           events: [
             { name: 'dialogOpened', description: 'Sent to responders when a dialog opens (payload: the OpenDialog).', payload: { kind: 'reference', reference: 'OpenDialog' } },
             { name: 'dialogClosed', description: 'Sent to responders when a dialog closes (payload: { dialogId, answered }).', payload: { kind: 'object', properties: {} } },
+            { name: 'questionClosed', description: 'Sent to the conversation showing a question when it closes (payload: { dialogId, answered, confirmed, value? }).', payload: { kind: 'object', properties: {} } },
           ],
         },
         tags: ['system', 'security'],
@@ -219,6 +262,10 @@ export class DialogBroker extends Abject {
     for (const [presenterId, dialogId] of this.presenting) {
       invariant(this.open.has(dialogId), 'DialogBroker: a presenter is showing a dialog that is not open');
       invariant([...this.presenters.values()].includes(presenterId), 'DialogBroker: an unregistered surface is presenting');
+    }
+    for (const [dialogId, chat] of this.claimed) {
+      invariant(this.open.has(dialogId), 'DialogBroker: a conversation is showing a dialog that is not open');
+      invariant(this.chats.has(chat), 'DialogBroker: a conversation that is not watching shows a dialog');
     }
   }
 
@@ -251,6 +298,30 @@ export class DialogBroker extends Abject {
       return true;
     });
 
+    // ── Conversations: built-in Chats come and go with their windows, so
+    // they join after the seal. Each may answer only what it took.
+
+    this.on('watchQuestions', async (msg: AbjectMessage) => {
+      const from = msg.routing.from;
+      if (!(await this.isBuiltInCaller(from, ['Chat']))) throw new Error('Only a conversation may show questions');
+      this.chats.add(from);
+      return true;
+    });
+
+    this.on('unwatchQuestions', (msg: AbjectMessage) => {
+      this.forgetChat(msg.routing.from);
+      return true;
+    });
+
+    this.on('releaseQuestion', (msg: AbjectMessage) => {
+      const { dialogId } = (msg.payload ?? {}) as { dialogId?: string };
+      if (!dialogId || this.claimed.get(dialogId) !== msg.routing.from) return false;
+      this.claimed.delete(dialogId);
+      const pending = this.open.get(dialogId);
+      if (pending) this.presentNext(pending.dialog.kind);
+      return true;
+    });
+
     // ── Asking ─────────────────────────────────────────────────────────
 
     this.on('askPerson', (msg: AbjectMessage) => {
@@ -262,6 +333,9 @@ export class DialogBroker extends Abject {
       // on each beat, so they expire only if this object is gone.
       const stopBeating = this.awaitingHuman(`${spec.kind}: ${spec.title}`, spec.taskId);
       this.open.set(dialogId, { dialog, msg, askedById: msg.routing.from, stopBeating });
+      // A goal's typed question goes to the conversation following the goal
+      // when one takes it; no window draws it while that is being settled.
+      if (spec.kind === 'prompt' && spec.goalId && this.chats.size > 0) this.offering.add(dialogId);
       void this.announce(dialogId);
       return DEFERRED_REPLY;
     });
@@ -290,7 +364,8 @@ export class DialogBroker extends Abject {
       const from = msg.routing.from;
       const isResponder = this.responders.has(from);
       const isItsPresenter = this.presenting.get(from) === dialogId;
-      if (!isResponder && !isItsPresenter) {
+      const isItsChat = this.claimed.get(dialogId!) === from;
+      if (!isResponder && !isItsPresenter && !isItsChat) {
         log.warn(`respond DENIED for unauthorized sender ${from.slice(0, 8)}`);
         throw new Error('Not authorized to answer dialogs');
       }
@@ -310,7 +385,7 @@ export class DialogBroker extends Abject {
         confirmed: yes,
         ...(yes && dialog.kind === 'prompt' ? { value } : {}),
         ...(yes && dialog.kind === 'options' ? { option } : {}),
-        via: isItsPresenter ? 'presenter' : 'responder',
+        via: isItsPresenter ? 'presenter' : isItsChat ? 'chat' : 'responder',
       });
       return true;
     });
@@ -355,6 +430,8 @@ export class DialogBroker extends Abject {
       resource: str(p.resource),
       detail: Array.isArray(p.detail) ? (p.detail as unknown[]).filter((d): d is string => typeof d === 'string') : undefined,
       taskId: str(p.taskId),
+      goalId: kind === 'prompt' ? str(p.goalId) : undefined,
+      choices: kind === 'prompt' ? cleanChoices(p.choices) : undefined,
       topic: str(p.topic) ?? (kind === 'options' ? 'choice' : kind),
     };
     if (p.card !== undefined) {
@@ -386,6 +463,31 @@ export class DialogBroker extends Abject {
     return spec;
   }
 
+  /** Offer a goal's question to each conversation in turn; the first that follows the goal takes it. */
+  private async offerToChats(dialog: OpenDialog): Promise<AbjectId | undefined> {
+    for (const chat of [...this.chats]) {
+      try {
+        const took = await this.request<boolean>(request(this.id, chat, 'offerQuestion', dialog), CHAT_OFFER_MS);
+        if (took === true) return chat;
+      } catch {
+        // Gone or not answering: it is offered nothing more.
+        this.forgetChat(chat);
+      }
+    }
+    return undefined;
+  }
+
+  /** A conversation is gone: what it was showing goes to the dialog windows. */
+  private forgetChat(chat: AbjectId): void {
+    this.chats.delete(chat);
+    for (const [dialogId, holder] of [...this.claimed]) {
+      if (holder !== chat) continue;
+      this.claimed.delete(dialogId);
+      const pending = this.open.get(dialogId);
+      if (pending) this.presentNext(pending.dialog.kind);
+    }
+  }
+
   /** Tell the remote surfaces, then hand the dialog to its presenter if free. */
   private async announce(dialogId: string): Promise<void> {
     const pending = this.open.get(dialogId);
@@ -397,6 +499,21 @@ export class DialogBroker extends Abject {
     for (const responder of this.responders) {
       try { this.send(event(this.id, responder, 'dialogOpened', pending.dialog)); } catch { /* surface gone */ }
     }
+    if (this.offering.has(dialogId)) {
+      const taker = await this.offerToChats(pending.dialog);
+      this.offering.delete(dialogId);
+      if (taker && this.open.has(dialogId) && this.chats.has(taker)) {
+        this.claimed.set(dialogId, taker);
+        log.info(`${dialogId} shown in a conversation: ${taker.slice(0, 8)}`);
+        this.checkInvariants();
+        return;
+      }
+      // Closed while it was being offered: the chat that took it hears so.
+      if (taker && !this.open.has(dialogId)) {
+        try { this.send(event(this.id, taker, 'questionClosed', { dialogId, answered: false, confirmed: false })); } catch { /* gone */ }
+        return;
+      }
+    }
     this.presentNext(pending.dialog.kind);
   }
 
@@ -406,7 +523,7 @@ export class DialogBroker extends Abject {
     if (!presenter || this.presenting.has(presenter)) return;
     const kinds = [...this.presenters.entries()].filter(([, id]) => id === presenter).map(([k]) => k);
     const next = [...this.open.values()]
-      .filter(p => kinds.includes(p.dialog.kind))
+      .filter(p => kinds.includes(p.dialog.kind) && !this.claimed.has(p.dialog.dialogId) && !this.offering.has(p.dialog.dialogId))
       .sort((a, b) => a.dialog.openedAt - b.dialog.openedAt)[0];
     if (!next) return;
     this.presenting.set(presenter, next.dialog.dialogId);
@@ -429,6 +546,17 @@ export class DialogBroker extends Abject {
 
     for (const responder of this.responders) {
       try { this.send(event(this.id, responder, 'dialogClosed', { dialogId, answered: answer.answered })); } catch { /* surface gone */ }
+    }
+    this.offering.delete(dialogId);
+    const chat = this.claimed.get(dialogId);
+    if (chat) {
+      this.claimed.delete(dialogId);
+      try {
+        this.send(event(this.id, chat, 'questionClosed', {
+          dialogId, answered: answer.answered, confirmed: answer.confirmed,
+          ...(answer.value !== undefined ? { value: answer.value } : {}),
+        }));
+      } catch { /* conversation gone */ }
     }
     for (const [presenter, showing] of this.presenting) {
       if (showing !== dialogId) continue;
@@ -453,6 +581,8 @@ export class DialogBroker extends Abject {
       try { this.sendDeferredReply(pending.msg, { answered: false, confirmed: false }); } catch { /* bus gone */ }
     }
     this.presenting.clear();
+    this.claimed.clear();
+    this.offering.clear();
   }
 
   protected override askPrompt(question: string): string {

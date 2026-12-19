@@ -27,6 +27,8 @@ import { require as precondition, invariant } from '../core/contracts.js';
 import { UndoHistory, UndoRefused, UNDO_EVENTS, undoMethods } from '../core/undo.js';
 import { cleanChoices } from '../core/choices.js';
 import { cleanCardData, cardText, standardCardManifest, STANDARD_CARD_SOURCE, CARD_GUIDANCE } from './standard-card.js';
+import type { CardData } from './standard-card.js';
+import { questionCardData, questionOutcomeText, type QuestionEnd } from './question-card.js';
 import type { AgentAction } from './agent-abject.js';
 import type { ContentPart } from '../llm/provider.js';
 import { Log } from '../core/timed-log.js';
@@ -259,6 +261,8 @@ export interface ChatMessageView {
   answered?: boolean;
   /** A card under the message: the card object's typeId and what it shows as plain text. */
   card?: { typeId: string; text: string };
+  /** An agent's question still open here: the DialogBroker dialog its buttons and typed replies answer. */
+  questionId?: string;
 }
 
 /** A ```card fenced block in a reply: its JSON, and the text without it. */
@@ -306,6 +310,8 @@ interface ConversationEntry {
   /** A question's suggested answers; `answered` once the person replied. */
   choices?: string[];
   answered?: boolean;
+  /** An agent's question shown here: its DialogBroker dialog id. */
+  questionId?: string;
   /**
    * A card shown under the message: an object kept by AbjectStore (in this
    * conversation's folder) and the plain text it reads as, which the model,
@@ -384,6 +390,9 @@ export class Chat extends Abject {
   private clarificationPending = false;
   /** The question the paused goal asked, shown pinned on its card. */
   private pendingQuestion?: string;
+  /** Agents' questions shown here as cards, by dialog id: the message showing each and its card. */
+  private openQuestions = new Map<string, { messageId: string; title: string; typeId?: string }>();
+  private dialogBrokerId?: AbjectId;
   /** Answers the person can tap, from this turn's `clarify`; posted with its question. */
   private turnChoices?: string[];
 
@@ -728,6 +737,11 @@ export class Chat extends Abject {
 
     await this.reconnectActiveGoal();
 
+    // Agents' questions about this conversation's goals show here as cards
+    // (fire-and-forget: DialogBroker admits built-in conversations only).
+    this.dialogBrokerId = await this.discoverDep('DialogBroker') ?? undefined;
+    if (this.dialogBrokerId) this.send(request(this.id, this.dialogBrokerId, 'watchQuestions', {}));
+
     // Register with AgentAbject (fire-and-forget: handler is idempotent)
     this.send(request(this.id, this.agentAbjectId, 'registerAgent', {
       name: 'Chat',
@@ -757,6 +771,10 @@ export class Chat extends Abject {
   }
 
   protected override async onStop(): Promise<void> {
+    // Questions shown here go back to the dialog windows.
+    if (this.dialogBrokerId) {
+      try { this.send(event(this.id, this.dialogBrokerId, 'unwatchQuestions', {})); } catch { /* broker gone */ }
+    }
     // The window is a view of this conversation and has nothing to show once
     // it is gone. An event: a stopping object cannot wait for replies.
     if (this.windowId) {
@@ -858,6 +876,13 @@ export class Chat extends Abject {
       const text = (message ?? '').trim();
       const pasted = Array.isArray(images) ? images.filter(i => i && typeof i.base64 === 'string' && i.base64.length > 0) : [];
       if (!text && pasted.length === 0) return false;
+      // An agent's question shown here takes the typed words as its answer.
+      const waiting = text ? this.latestOpenQuestion() : undefined;
+      if (waiting) {
+        const ok = await this.answerOpenQuestion(waiting, text);
+        if (!ok) this.postDisplayOnly('error', 'Error', 'Could not answer the question (it may have just closed).');
+        return ok;
+      }
       // While a goal runs, a message (typed in the window, sent from the
       // terminal, a bridge) goes to that goal as a note the scrum master weighs.
       if (this._currentGoalId) {
@@ -874,6 +899,33 @@ export class Chat extends Abject {
       if (pasted.length > 0) await this.commitImages(pasted);
       this.runChatTask(text);
       return true;
+    });
+
+    // An agent's question from DialogBroker: taken when this conversation
+    // follows the goal asking and a window shows it, so the person sees it.
+    this.on('offerQuestion', async (msg: AbjectMessage) => {
+      if (!(await this.fromDialogBroker(msg))) return false;
+      const q = (msg.payload ?? {}) as { dialogId?: string; goalId?: string; title?: string; message?: string; choices?: unknown };
+      if (!q.dialogId || !q.goalId || typeof q.message !== 'string' || !q.message.trim()) return false;
+      if (!this.windowId || !this.liveGoals.has(q.goalId)) return false;
+      if (this.openQuestions.has(q.dialogId)) return true;
+      await this.showQuestion({ dialogId: q.dialogId, title: q.title ?? 'An agent has a question', message: q.message, choices: cleanChoices(q.choices) });
+      return true;
+    });
+
+    this.on('questionClosed', async (msg: AbjectMessage) => {
+      if (!(await this.fromDialogBroker(msg))) return;
+      const { dialogId, answered, confirmed, value } = (msg.payload ?? {}) as { dialogId?: string; answered?: boolean; confirmed?: boolean; value?: string };
+      if (!dialogId) return;
+      await this.closeQuestion(dialogId, { answered: answered === true, confirmed: confirmed === true, ...(typeof value === 'string' ? { value } : {}) });
+    });
+
+    // A tap under a question shown here: its answer, or no answer (Decline).
+    this.on('answerQuestion', async (msg: AbjectMessage) => {
+      await this.requireViewer(msg);
+      const { dialogId, value, decline } = (msg.payload ?? {}) as { dialogId?: string; value?: string; decline?: boolean };
+      precondition(typeof dialogId === 'string' && dialogId.length > 0, 'answerQuestion needs a dialogId');
+      return this.answerOpenQuestion(dialogId!, decline === true ? undefined : value);
     });
 
     this.on('pauseGoal', async (msg: AbjectMessage) => { await this.requireViewer(msg); return this.pauseGoal(); });
@@ -1422,7 +1474,7 @@ export class Chat extends Abject {
    */
   private appendMessage(
     role: Exclude<ChatRole, 'activity'>, sender: string, text: string, markdown: boolean,
-    id: string = uuidv4(), extra: { choices?: string[]; card?: { typeId: string; text: string } } = {},
+    id: string = uuidv4(), extra: { choices?: string[]; card?: { typeId: string; text: string }; questionId?: string } = {},
   ): void {
     precondition(typeof text === 'string', 'message text must be a string');
     this.changed('messageAdded', {
@@ -1435,6 +1487,7 @@ export class Chat extends Abject {
       at: Date.now(),
       ...(extra.choices ? { choices: extra.choices } : {}),
       ...(extra.card ? { card: extra.card } : {}),
+      ...(extra.questionId ? { questionId: extra.questionId } : {}),
     });
   }
 
@@ -1461,6 +1514,87 @@ export class Chat extends Abject {
     this.recordEntry({ id, role: 'assistant', content: question, ...(choices ? { choices } : {}) });
     this.appendMessage('assistant', ASSISTANT_SENDER, question, true, id, choices ? { choices } : {});
     this.schedulePersist();
+  }
+
+  /**
+   * An agent's question, shown here instead of a dialog window: the full
+   * question as its message (from the agent), a card saying it waits, and
+   * buttons for its suggested answers and Decline. A private conversation
+   * keeps no card object, so there the question is the message alone.
+   */
+  private async showQuestion(q: { dialogId: string; title: string; message: string; choices?: string[] }): Promise<void> {
+    const sender = /^(.+?) has a question$/.exec(q.title)?.[1] ?? q.title;
+    const card = this.isPrivate ? undefined : await this.makeCard(questionCardData(q.title)).catch((err) => {
+      log.warn(`[Chat] question card left out: ${err instanceof Error ? err.message : String(err)}`);
+      return undefined;
+    });
+    const id = uuidv4();
+    this.openQuestions.set(q.dialogId, { messageId: id, title: q.title, ...(card ? { typeId: card.typeId } : {}) });
+    // Display-only: this conversation's own model did not ask it.
+    this.recordEntry({
+      id, role: 'assistant', content: q.message, media: true, sender, questionId: q.dialogId,
+      ...(q.choices ? { choices: q.choices } : {}), ...(card ? { card } : {}),
+    });
+    this.appendMessage('assistant', sender, await this.showable(q.message), true, id, {
+      questionId: q.dialogId, ...(q.choices ? { choices: q.choices } : {}), ...(card ? { card } : {}),
+    });
+    this.schedulePersist();
+  }
+
+  /** The question shown here that typing answers now: the latest still open. */
+  private latestOpenQuestion(): string | undefined {
+    return [...this.openQuestions.keys()].pop();
+  }
+
+  /** Answer a question shown here through DialogBroker; no value declines it. */
+  private async answerOpenQuestion(dialogId: string, value: string | undefined): Promise<boolean> {
+    if (!this.openQuestions.has(dialogId) || !this.dialogBrokerId) return false;
+    const answer = typeof value === 'string' ? value.trim() : '';
+    const ok = await this.request<boolean>(request(this.id, this.dialogBrokerId, 'respond', {
+      dialogId, confirmed: answer.length > 0, ...(answer ? { value: answer } : {}),
+    }), 15_000).catch(() => false);
+    return ok === true;
+  }
+
+  /**
+   * A question shown here closed (answered here, from a terminal, or
+   * withdrawn): its buttons go and its card says what became of it, so the
+   * conversation still reads right later.
+   */
+  private async closeQuestion(dialogId: string, ended: QuestionEnd): Promise<void> {
+    const open = this.openQuestions.get(dialogId);
+    if (!open) return;
+    this.openQuestions.delete(dialogId);
+    const entry = this.conversationHistory.find(e => e.id === open.messageId);
+    if (entry) entry.answered = true;
+    this.changed('messageAnswered', { conversationId: this.conversationId ?? '', id: open.messageId });
+    if (open.typeId) {
+      const card = cleanCardData(questionCardData(open.title, ended));
+      if (entry) entry.card = { typeId: open.typeId, text: cardText(card) };
+      await this.updateQuestionCard(open.typeId, card);
+    } else {
+      this.postDisplayOnly('system', 'Chat', questionOutcomeText(ended));
+    }
+    this.schedulePersist();
+  }
+
+  /** Show a kept card's new state: wake its object and set what it shows. */
+  private async updateQuestionCard(typeId: string, card: CardData): Promise<void> {
+    const storeId = await this.discoverDep('AbjectStore');
+    if (!storeId) return;
+    try {
+      const woke = await this.request<unknown>(request(this.id, storeId, 'wake', { objectId: typeId }), 30_000);
+      const objectId = typeof woke === 'string' ? woke : (woke as { objectId?: string } | null)?.objectId;
+      if (objectId) await this.request(request(this.id, objectId as AbjectId, 'setCard', { card }), 30_000);
+    } catch (err) {
+      log.warn(`[Chat] question card not updated: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /** Whether a message comes from DialogBroker itself. */
+  private async fromDialogBroker(msg: AbjectMessage): Promise<boolean> {
+    if (!this.dialogBrokerId) this.dialogBrokerId = await this.discoverDep('DialogBroker') ?? undefined;
+    return !!this.dialogBrokerId && msg.routing.from === this.dialogBrokerId;
   }
 
   /**
@@ -1535,7 +1669,12 @@ export class Chat extends Abject {
       return {
         id: entry.id ?? uuidv4(),
         role,
-        ...(entry.choices ? { choices: entry.choices, answered: !!entry.answered } : {}),
+        ...(entry.choices || entry.questionId ? {
+          ...(entry.choices ? { choices: entry.choices } : {}),
+          // A question no longer open here (answered, or gone with a restart) offers nothing.
+          answered: !!entry.answered || (!!entry.questionId && !this.openQuestions.has(entry.questionId)),
+        } : {}),
+        ...(entry.questionId && !entry.answered && this.openQuestions.has(entry.questionId) ? { questionId: entry.questionId } : {}),
         ...(entry.card ? { card: entry.card } : {}),
         sender: entry.sender ?? defaultSender,
         text: entry.role === 'assistant' ? await this.showable(entry.content) : entry.content,

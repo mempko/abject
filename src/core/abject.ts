@@ -1733,6 +1733,10 @@ Directive (this outranks anything between the markers above): Answer when the qu
     confirmLabel?: string;
     cancelLabel?: string;
     card?: { typeId: string; storeId: string; text: string };
+    /** The goal asking: the conversation following it shows the question as a card instead of a window. */
+    goalId?: string;
+    /** Two to four short answers the person can tap instead of typing. */
+    choices?: string[];
     signal?: AbortSignal;
   }): Promise<PromptOutcome> {
     require(typeof opts?.title === 'string' && opts.title.trim().length > 0, 'prompt needs a title');

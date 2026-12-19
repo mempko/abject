@@ -20,6 +20,7 @@ import Ajv from 'ajv';
 import { AbjectId, AbjectMessage, InterfaceId } from '../core/types.js';
 import { withKeyedLock } from '../core/keyed-lock.js';
 import { Abject, type PromptOutcome } from '../core/abject.js';
+import { cleanChoices } from '../core/choices.js';
 import { request, event } from '../core/message.js';
 import {
   require,
@@ -5989,9 +5990,9 @@ Variants: \`{ "action": "recall", "pattern": "ExactName|other" }\` for exact ide
 
 **ask_user** action (built-in, available alongside your other actions):
 \`\`\`json
-{ "action": "ask_user", "question": "one clear question", "expect": "the person answers with ..." }
+{ "action": "ask_user", "question": "one clear question", "choices": ["optional short answer", "another"], "expect": "the person answers with ..." }
 \`\`\`
-The question goes to the person and their answer comes back as this step's result. Ask when the request leaves open a choice that changes the outcome, and before an action that acts for the person outside this system and is hard to undo (sending, posting, accepting, buying, deleting): name the action and what it will touch, then go ahead on their answer. Ask one question at a time and say what you will do under each likely answer. When nobody answers, the result says so: take the reading the request most plainly supports and say which, or stop and report what is unclear. When the person cancels the question, the result says that too: they chose not to answer it, so carry on without it or finish and say what is still needed.`, true);
+The question goes to the person and their answer comes back as this step's result. When the likely answers are few and short, list them as choices (two to four, a few words each) so the person can tap one; leave choices out otherwise, and they can always type anything. Ask when the request leaves open a choice that changes the outcome, and before an action that acts for the person outside this system and is hard to undo (sending, posting, accepting, buying, deleting): name the action and what it will touch, then go ahead on their answer. Ask one question at a time and say what you will do under each likely answer. When nobody answers, the result says so: take the reading the request most plainly supports and say which, or stop and report what is unclear. When the person cancels the question, the result says that too: they chose not to answer it, so carry on without it or finish and say what is still needed.`, true);
     }
 
     // Guidance on the built-in submit_job verb. Safe to state for every
@@ -6619,6 +6620,9 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
     if (action.action === 'ask_user') {
       const question = typeof action.question === 'string' ? action.question.trim() : '';
       if (!question) throw new Error('ask_user needs a question');
+      // The conversation following this goal shows the question as a card.
+      const goalId = entry.goalId ?? entry.incomingGoalId;
+      const choices = cleanChoices((action as { choices?: unknown }).choices);
       // DialogBroker reaches whoever answers (a window on the desktop, the
       // abject command in a terminal). The person may take a while, so the
       // caller hears the task is waiting on them rather than idle.
@@ -6627,7 +6631,11 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
       const heartbeat = this.setRecurringTimer(waiting, AgentAbject.JOB_KEEPALIVE_MS);
       let ended: PromptOutcome;
       try {
-        ended = await this.promptOutcome({ title: `${agentName} has a question`, message: question.slice(0, 2000), placeholder: 'Your answer' });
+        ended = await this.promptOutcome({
+          title: `${agentName} has a question`, message: question.slice(0, 2000), placeholder: 'Your answer',
+          ...(goalId ? { goalId } : {}),
+          ...(choices ? { choices } : {}),
+        });
       } finally {
         this.cancelTimer(heartbeat);
       }
