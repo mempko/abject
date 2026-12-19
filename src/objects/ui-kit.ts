@@ -240,7 +240,8 @@ export function busyFrameOps(id: string, rect: WindowRect, opts: BusyFrameOption
     },
     {
       op: 'animate', id: `${id}-frame`,
-      params: { channel: 'opacity', loop: true, keyframes: frameBreath },
+      // A busy light is background: the desktop redraws it at most 30 fps.
+      params: { channel: 'opacity', loop: true, keyframes: frameBreath, ambient: true },
     },
   ];
   (vivid ? [path, opposite] : [path]).forEach((p, i) => {
@@ -267,7 +268,7 @@ export function busyFrameOps(id: string, rect: WindowRect, opts: BusyFrameOption
       },
       {
         op: 'animate', id: runner,
-        params: { channel: 'position', path: p, duration: lap, loop: true, easing: 'linear' },
+        params: { channel: 'position', path: p, duration: lap, loop: true, easing: 'linear', ambient: true },
       },
     );
   });

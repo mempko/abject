@@ -289,6 +289,20 @@ function hash01(n: number, salt: number): number {
  * inverse view-projection (works for off-axis projections too: points at one
  * NDC depth lie on a plane parallel to the image plane).
  */
+/**
+ * Whether a streaming emitter is a slow drift (motes, embers, dust) that can
+ * redraw at the desktop's ambient 30 fps: no particle ever moves faster than
+ * `maxPxPerSec`, counting its launch speed, its turbulence and what gravity
+ * adds over its life (drag only slows it, so it is left out). A burst-only
+ * emitter is never ambient: it answers something that just happened.
+ */
+export function isAmbientEmitter(p: Record<string, unknown>, maxPxPerSec: number): boolean {
+  if (!(num(p.rate, 0) > 0)) return false;
+  const [, fastest] = range(p.speed, [20, 60]);
+  const fall = Math.abs(num(p.gravity, 0)) * Math.max(0, num(p.lifetime, 1500)) / 1000;
+  return Math.abs(fastest) + Math.max(0, num(p.turbulence, 0)) + fall <= maxPxPerSec;
+}
+
 export function billboardBasis(invViewProj: Mat4): { right: Vec3Tuple; up: Vec3Tuple } {
   const o = mat4TransformPoint(invViewProj, vec3(0, 0, 0));
   const x = mat4TransformPoint(invViewProj, vec3(0.5, 0, 0));

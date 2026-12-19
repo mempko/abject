@@ -2629,6 +2629,7 @@ Draw:     this.call(canvasId, 'draw', { commands: [{ type, surfaceId: 'c', param
           { to, from?, duration, easing?, loop?, yoyo?, delay?, path?: [[x,y,z], ...] }, or keyframes:
           [{ t: ms, value, easing? }, ...], or spring: true | { stiffness (170), damping (26), mass } with to
           (send a new to and it retargets smoothly, keeping its speed: ideal for values that follow live data).
+          ambient: true marks a background loop (a busy light): the desktop redraws it at most 30 fps.
           { stop: true } cancels. CONSTRAINTS are node params evaluated every frame: lookAt: [x,y,z] | { node: id }
           turns the node's +z toward a point or node; follow: { node: id, offset?, stiffness? } eases it after
           another node. Looping animations and streaming particles keep the desktop redrawing; one-shot ones let

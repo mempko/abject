@@ -228,7 +228,8 @@ export interface SceneOp {
    * For op:'animate', params is the animation spec:
    *   { channel?: 'position'|'rotation'|'scale'|'color'|'emissive'|'opacity',
    *     to?, from?, duration?, easing?, loop?, yoyo?, delay?,
-   *     preset?: 'spin'|'orbit'|'bob'|'pulse', path?: number[][], stop?: boolean }
+   *     preset?: 'spin'|'orbit'|'bob'|'pulse', path?: number[][], stop?: boolean,
+   *     ambient?: true (a background loop: redrawn at most 30 fps) }
    */
   params?: Record<string, unknown>;
 }

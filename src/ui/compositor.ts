@@ -65,7 +65,7 @@ import { mat4StripScale, mat4TransformDir, vec3Add, vec3Scale, vec3Sub, vec3Dot,
 import { rayPlaneT, projectToScreen, raySurfacePlane } from './gl/picking.js';
 import { ClipMode, clipModeOf, parseDraggable, DragSpec, RAIL_Z_THRESHOLD, isScreenAnchor, type ScreenAnchor } from './gl/scene-types.js';
 // Motion: GPU particles, keyframe / spring tracks, constraints, node cameras.
-import { GpuParticles, billboardBasis } from './gl/gpu-particles.js';
+import { GpuParticles, billboardBasis, isAmbientEmitter } from './gl/gpu-particles.js';
 import {
   KeyframeTrack, Spring, buildKeyframeTrack, sampleKeyframes, createSpring, retargetSpring, stepSpring,
   lookAtEuler, followStep, MOTION_PRESETS, expandMotionPreset,
@@ -772,7 +772,7 @@ interface NodeAnim {
   spring?: Spring;
   /** performance.now() of the spring's last step. */
   lastT?: number;
-  /** Cached isAmbientAnim result (the fields it reads never change). */
+  /** Cached isAmbientAnim result (the fields it reads never change), or true when the op said ambient. */
   ambient?: boolean;
 }
 
@@ -4398,7 +4398,10 @@ export class Compositor {
       gl.depthMask(false);
     }
     for (const p of particleEntries) {
-      if (this.drawParticleNode(key, p.node, p.rp, surfaceModel, cam, opts?.deferred === true)) this.needsRender = true;
+      if (!this.drawParticleNode(key, p.node, p.rp, surfaceModel, cam, opts?.deferred === true)) continue;
+      // A slow drift (a busy light's motes) redraws at the ambient 30 fps.
+      if (isAmbientEmitter(p.rp, AMBIENT_MAX_SPEED * 1000)) this.ambientNext = true;
+      else this.needsRender = true;
     }
     if (opts?.deferred && particleEntries.length > 0) {
       gl.depthMask(true);
@@ -5699,7 +5702,9 @@ export class Compositor {
       blend: spec.blend === 'normal' ? 'normal' : 'additive',
       now,
     });
-    if (trail.isActive(now)) this.needsRender = true;
+    // A fading trail needs frames, but at most the ambient 30 fps: what moves
+    // its node (an animation, a drag, an update) asks for its own rate.
+    if (trail.isActive(now)) this.ambientNext = true;
   }
 
   /**
@@ -5981,7 +5986,10 @@ export class Compositor {
     const now = performance.now();
     const curve = this.easingOf(p.easing);
     const delay = (p.delay as number) ?? 0;
-    const base = { start: now + delay, loop: p.loop === true, yoyo: p.yoyo === true, curve };
+    // A loop its author calls ambient (a busy light, a breathing frame) is
+    // background: it redraws at most 30 fps, whatever its speed.
+    const ambient = p.ambient === true ? true : undefined;
+    const base = { start: now + delay, loop: p.loop === true, yoyo: p.yoyo === true, curve, ambient };
     const preset = p.preset as string | undefined;
     if (preset) {
       const dur = (p.duration as number) ?? (preset === 'spin' ? 6000 : preset === 'orbit' ? 8000 : 1500);
