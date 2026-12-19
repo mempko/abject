@@ -12,8 +12,16 @@
  *
  * Self-contained render modules (lines, particles, post effects) use the same
  * context directly, so the tracker watches the context itself: install()
- * wraps enable, disable, bindFramebuffer, blitFramebuffer and clear on this
- * one context object. It errs toward "dirty": a framebuffer it has not seen
+ * wraps enable, disable, depthMask, bindFramebuffer, blitFramebuffer and clear
+ * on this one context object.
+ *
+ * It never ASKS the context anything (getParameter, isEnabled): in Chrome a
+ * query waits for the GPU process to finish every queued command. One query
+ * per clear stalled a 3D scene to 3 fps (measured 2026-12-18, Pong3d: 350 ms
+ * a frame in getParameter). It starts from a fresh context's state, which is
+ * what it sees when installed on a new context or reset on a restored one.
+ *
+ * It errs toward "dirty": a framebuffer it has not seen
  * cleared, a context it has just been installed on or restored, a scissored
  * clear, a clear with depth writes masked, and any offscreen target after new
  * depth storage or a new attachment all count as holding depth.
@@ -42,20 +50,18 @@ export interface DepthGl {
   readonly DEPTH_BUFFER_BIT: number;
   readonly FRAMEBUFFER: number;
   readonly DRAW_FRAMEBUFFER: number;
-  readonly DEPTH_WRITEMASK: number;
-  readonly DRAW_FRAMEBUFFER_BINDING: number;
   enable(cap: number): void;
   disable(cap: number): void;
-  isEnabled(cap: number): boolean;
+  depthMask(on: boolean): void;
   bindFramebuffer(target: number, fb: Fb): void;
   blitFramebuffer(...args: number[]): void;
   clear(mask: number): void;
-  getParameter(pname: number): unknown;
 }
 
 export class DepthTracker {
   private depthTest = false;
   private scissor = false;
+  private depthWrites = true;
   private drawFb: Fb = null;
   /** Framebuffers known to hold only cleared depth; any other is dirty. */
   private cleanFbs = new WeakSet<WebGLFramebuffer>();
@@ -65,13 +71,18 @@ export class DepthTracker {
     this.reset();
   }
 
-  /** Forget everything (install, context restored): every framebuffer may hold depth. */
+  /**
+   * Start over from a fresh context's state (call it when the context is
+   * restored): every framebuffer may hold depth, both tests are off, depth
+   * writes are on and the screen is bound.
+   */
   reset(): void {
     this.cleanFbs = new WeakSet();
     this.cleanDefault = false;
-    this.depthTest = this.gl.isEnabled(this.gl.DEPTH_TEST);
-    this.scissor = this.gl.isEnabled(this.gl.SCISSOR_TEST);
-    this.drawFb = (this.gl.getParameter(this.gl.DRAW_FRAMEBUFFER_BINDING) as Fb) ?? null;
+    this.depthTest = false;
+    this.scissor = false;
+    this.depthWrites = true;
+    this.drawFb = null;
   }
 
   private setClean(clean: boolean): void {
@@ -85,7 +96,7 @@ export class DepthTracker {
     return !(this.drawFb === null ? this.cleanDefault : this.cleanFbs.has(this.drawFb));
   }
 
-  /** Wrap the context's state calls so every user of it is seen. */
+  /** Wrap the context's state calls so every user of it is seen. Install on a fresh context. */
   install(): this {
     const gl = this.gl as DepthGl & Record<string, unknown>;
     const enable = gl.enable.bind(gl);
@@ -93,11 +104,13 @@ export class DepthTracker {
     const bind = gl.bindFramebuffer.bind(gl);
     const blit = gl.blitFramebuffer.bind(gl);
     const clear = gl.clear.bind(gl);
+    const depthMask = gl.depthMask.bind(gl);
     gl.enable = (cap: number) => { enable(cap); this.onEnable(cap, true); };
     gl.disable = (cap: number) => { disable(cap); this.onEnable(cap, false); };
     gl.bindFramebuffer = (target: number, fb: Fb) => { bind(target, fb); this.onBind(target, fb); };
     gl.blitFramebuffer = (...args: number[]) => { blit(...args); this.onBlit(args[8]); };
     gl.clear = (mask: number) => { clear(mask); this.onClear(mask); };
+    gl.depthMask = (on: boolean) => { depthMask(on); this.depthWrites = !!on; };
     // New depth storage (a resized offscreen target) is zero-filled, not
     // cleared, and a new attachment brings depth of its own: either way an
     // offscreen target marked clean may no longer be. Forget them all.
@@ -137,7 +150,7 @@ export class DepthTracker {
   private onClear(mask: number): void {
     if (!(mask & this.gl.DEPTH_BUFFER_BIT)) return;
     // A scissored clear leaves depth outside the box, and a masked one clears nothing.
-    if (this.scissor || this.gl.getParameter(this.gl.DEPTH_WRITEMASK) === false) return;
+    if (this.scissor || !this.depthWrites) return;
     // Still dirty if the depth test stays on: the next draw writes depth with no call we see.
     this.setClean(!this.depthTest);
   }

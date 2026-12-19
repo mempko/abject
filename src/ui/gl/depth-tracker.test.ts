@@ -2,24 +2,26 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DepthTracker, type DepthGl } from './depth-tracker.js';
 
-/** A WebGL stand-in with just the state the tracker reads. */
+/**
+ * A WebGL stand-in. Its queries throw: in Chrome a getParameter or isEnabled
+ * waits for the GPU process to drain, and one per depth clear stalled 3D
+ * scenes to 3 fps, so the tracker must only ever watch calls, never ask.
+ */
 function fakeGl() {
-  const caps = new Set<number>();
-  let drawFb: object | null = null;
-  let depthMask = true;
+  const stall = (name: string) => () => { throw new Error(`the depth tracker called gl.${name}: a query stalls the GPU pipeline`); };
   const gl = {
     DEPTH_TEST: 0x0b71, SCISSOR_TEST: 0x0c11, DEPTH_BUFFER_BIT: 0x100, COLOR_BUFFER_BIT: 0x4000,
     FRAMEBUFFER: 0x8d40, DRAW_FRAMEBUFFER: 0x8ca9, READ_FRAMEBUFFER: 0x8ca8,
-    DEPTH_WRITEMASK: 0x0b72, DRAW_FRAMEBUFFER_BINDING: 0x8ca6,
     clears: 0,
-    enable(cap: number) { caps.add(cap); },
-    disable(cap: number) { caps.delete(cap); },
-    isEnabled(cap: number) { return caps.has(cap); },
-    bindFramebuffer(target: number, fb: object | null) { if (target !== gl.READ_FRAMEBUFFER) drawFb = fb; },
+    enable(_cap: number) {},
+    disable(_cap: number) {},
+    bindFramebuffer(_target: number, _fb: object | null) {},
     blitFramebuffer(..._args: number[]) {},
     clear(mask: number) { if (mask & gl.DEPTH_BUFFER_BIT) gl.clears++; },
-    depthMask(on: boolean) { depthMask = on; },
-    getParameter(p: number) { return p === gl.DEPTH_WRITEMASK ? depthMask : p === gl.DRAW_FRAMEBUFFER_BINDING ? drawFb : null; },
+    depthMask(_on: boolean) {},
+    getParameter: stall('getParameter'),
+    isEnabled: stall('isEnabled'),
+    getError: stall('getError'),
   };
   return gl;
 }
