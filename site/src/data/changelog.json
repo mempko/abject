@@ -1,5 +1,22 @@
 [
   {
+    "version": "0.16.23",
+    "date": "2026-12-19",
+    "title": "Editors Can Talk to Your Abjects",
+    "summary": "Code editors and other tools that speak the Agent Client Protocol (ACP) can now use Abject as their agent, and agents' questions now show up right in the conversation. The 3D desktop also does less redundant GPU work, and the terminal handles mouse movement better.",
+    "highlights": [
+      "New `abject acp` mode: Abject can run as an Agent Client Protocol agent, so an editor that supports ACP can start sessions with it; each ACP session maps to an Abject conversation",
+      "Agents' questions now appear as cards in the chat conversation, so you can see and answer them where the work is happening",
+      "Lighter 3D desktop: busy lights, slow particle drifts and fading trails redraw at the ambient 30 fps, depth clears are skipped when nothing has drawn depth since the last one, and depth state is tracked without querying the graphics context"
+    ],
+    "fixes": [
+      "Terminal: mouse motion is reported only in the mode the running program asks for, and only once per cell, instead of flooding it with events",
+      "3D rendering: depth state is now tracked from the calls the desktop makes rather than read back from the GPU, which avoids pipeline stalls",
+      "3D rendering: redundant depth buffer clears are skipped when nothing has written depth since the previous clear",
+      "3D rendering: ambient effects (busy lights, slow particle drifts, fading trails) keep redrawing at the ambient 30 fps"
+    ]
+  },
+  {
     "version": "0.16.22",
     "date": "2026-12-13",
     "title": "Arrow keys that work in terminal apps",
