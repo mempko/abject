@@ -42,6 +42,16 @@ const CHAT_MANAGER_INTERFACE: InterfaceId = 'abjects:chat-manager';
 
 const ROSTER_KEY = 'chats:roster';
 const DEFAULT_TITLE = 'New chat';
+
+/** The mark at the start of a conversation's title when an ACP client (an outside agent harness) made it. */
+export const ACP_TITLE_PREFIX = '[ACP] ';
+
+/** A title marked as an ACP client's: the prefix once, then the given title or the default. */
+export function acpTitle(title?: string): string {
+  const trimmed = (title ?? '').trim();
+  if (trimmed.startsWith(ACP_TITLE_PREFIX.trim())) return trimmed;
+  return `${ACP_TITLE_PREFIX}${trimmed || DEFAULT_TITLE}`;
+}
 const historyKey = (conversationId: string) => `chats:history:${conversationId}`;
 const activeGoalKey = (conversationId: string) => `chats:activegoal:${conversationId}`;
 /** The AbjectStore folder a conversation's cards live in. */
@@ -183,6 +193,7 @@ export class ChatManager extends Abject {
               description: 'Create a new conversation and return its ids. Opens its window on a desktop unless show is false.',
               parameters: [
                 { name: 'title', type: { kind: 'primitive', primitive: 'string' }, description: 'Optional starting title', optional: true },
+                { name: 'origin', type: { kind: 'primitive', primitive: 'string' }, description: "Who is making it: 'acp' marks the title with ACP_TITLE_PREFIX ('[ACP] ') so conversations an outside agent harness made are easy to find and clean up", optional: true },
                 { name: 'show', type: { kind: 'primitive', primitive: 'boolean' }, description: 'Open its window (default true; ignored without a display)', optional: true },
                 { name: 'private', type: { kind: 'primitive', primitive: 'boolean' }, description: 'Make it private: nothing in it is learned, its goals are deleted when they finish, and only the person\'s own views can read it', optional: true },
               ],
@@ -416,8 +427,9 @@ export class ChatManager extends Abject {
     });
 
     this.on('newConversation', async (msg: AbjectMessage) => {
-      const payload = (msg.payload ?? {}) as { title?: string; show?: boolean; private?: boolean };
-      return this.createConversation(payload.title, payload.show !== false, undefined, isPrivatePayload(payload));
+      const payload = (msg.payload ?? {}) as { title?: string; show?: boolean; private?: boolean; origin?: string };
+      const title = payload.origin === 'acp' ? acpTitle(payload.title) : payload.title;
+      return this.createConversation(title, payload.show !== false, undefined, isPrivatePayload(payload));
     });
 
     this.on('forkConversation', async (msg: AbjectMessage) => {

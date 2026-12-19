@@ -103,6 +103,7 @@ import { sharedHeapCageMb } from '../src/runtime/heap-cage.js';
 import { loadAuthConfig, SessionStore, type AuthConfig } from './auth.js';
 import { AuthGate } from './auth-gate.js';
 import { CliServer } from './cli-server.js';
+import { AcpBridge } from '../src/objects/acp-bridge.js';
 import { WebGateway } from '../src/objects/web-gateway.js';
 import { WebExposure } from '../src/objects/web-exposure.js';
 import { Log } from '../src/core/timed-log.js';
@@ -433,6 +434,8 @@ export async function bootServer(options: BootOptions): Promise<void> {
   // CLI port up front. Going through the runtime teardown to reach its onStop
   // means a teardown that wedges leaves this socket bound, and a bound CLI port
   // is what stops the NEXT `awaken` from starting at all.
+  // ACP sessions for `abject acp`; main thread, beside the gateway it serves.
+  runtime.objectFactory.registerConstructor('AcpBridge', () => new AcpBridge());
   let cliServer: CliServer | undefined;
   runtime.objectFactory.registerConstructor('CliServer',
     () => (cliServer = new CliServer({
@@ -913,6 +916,8 @@ export async function bootServer(options: BootOptions): Promise<void> {
   // BEFORE any workspace boots: DialogBroker's surfaces are then sealed, so no
   // user abject (they only exist inside workspaces) can ever register itself
   // and auto-answer permission dialogs.
+  // Spawned before CliServer, which subscribes to its turn events at init.
+  await supervisedSpawn('AcpBridge', 'permanent', systemTypeId('AcpBridge'));
   const cliServerId = await supervisedSpawn('CliServer', 'permanent', systemTypeId('CliServer'));
   await bootstrapRequest(dialogBrokerId, 'registerResponder', { objectId: cliServerId });
   await bootstrapRequest(dialogBrokerId, 'seal', {});

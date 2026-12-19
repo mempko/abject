@@ -36,6 +36,7 @@ import { runDoctor } from './doctor.js';
 import { liveInstance, readInstance } from '../server/instance-file.js';
 import { SETTINGS_HELP, isSettingsCommand, runSettingsCommand, settingsErrorText } from './settings.js';
 import { stripAnsi } from './markdown.js';
+import { runAcp } from './acp.js';
 import type { DialogInfo } from './client.js';
 
 const HELP = `abject ${cliVersion()} -- talk to Abject's agents from a terminal
@@ -55,6 +56,8 @@ usage: abject [command] [--data-dir DIR] [--url ws://host:port] [--plain]
   service install|uninstall|status   start the backend when you log in
   update [--check]    update an install made by the install script
   doctor              check the install
+  acp                 an Agent Client Protocol agent on stdin/stdout, for harnesses
+                      and editors (needs a running backend; each session is a chat)
   version             print the version
 
 The chat:  C-a c opens a chat, C-a 1..9 switches tabs, /help lists commands,
@@ -300,6 +303,19 @@ async function settings(dataDir: string, url: string | undefined, rest: string[]
   }
 }
 
+/**
+ * `abject acp`: an ACP agent on stdin/stdout. It never starts or waits for a
+ * backend, so a harness probing it hears at once that none is running.
+ */
+async function acp(dataDir: string, url?: string): Promise<void> {
+  const target = await findBackend(dataDir, url);
+  if (!target) {
+    const how = cliEdition() === 'desktop' ? 'start the Abject app' : 'start one with `abject start`';
+    throw new Error(`abject acp: no Abject backend is running (data directory ${dataDir}); ${how}.`);
+  }
+  await runAcp(target, cliVersion());
+}
+
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   const config = loadCliConfig();
@@ -375,6 +391,8 @@ async function main(): Promise<void> {
       return runUpdate({ checkOnly: args.check, dataDir });
     case 'doctor':
       return runDoctor(dataDir);
+    case 'acp':
+      return acp(dataDir, args.url);
     default:
       throw new Error(`Unknown command: ${args.command}. Try: abject help`);
   }

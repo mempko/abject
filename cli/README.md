@@ -94,6 +94,7 @@ cached per gateway URL (seven-day sessions, `server/auth.ts`).
 | `service install\|uninstall\|status` | Start the backend at login (`service.ts`). `install` is for the headless edition only; the desktop app has its own. |
 | `update [--check]` | Move an install-script install to the newest release (`update.ts`). |
 | `doctor` | Check the install (`doctor.ts`). |
+| `acp` | An Agent Client Protocol agent (JSON-RPC 2.0, protocol 1, one message per line) on stdin/stdout, for harnesses such as Chief and for editors (`acp.ts`). Each ACP session is a conversation (sessionId = conversationId, titled `[ACP] <dir>`). It never starts or waits for a backend: with none running it prints an error to stderr and exits 1. Stdout carries protocol messages only. |
 | `version` (`-v`), `help` (`-h`) | Print the version, or the usage text. |
 
 Global flags: `--data-dir DIR`, `--url ws://host:port`, `--plain`, `-f`/`--follow`, `--check`.
@@ -138,6 +139,19 @@ Global flags: `--data-dir DIR`, `--url ws://host:port`, `--plain`, `-f`/`--follo
 - **update.ts**: `cliVersion()`, the install-script layout, `runUpdate()`,
   and `restartBackend()`.
 - **doctor.ts**: one line per check, each with what to do about it.
+- **acp.ts**: `abject acp`. `AcpAgent` translates ACP JSON-RPC into the
+  `acp*` gateway ops and their events back into `session/update`
+  notifications and prompt answers. It holds no session state beyond the
+  prompt in flight; the sessions live in the backend's AcpBridge.
+  `LineReader` does the framing; `runAcp()` wires it to stdio and the
+  gateway. Supports `initialize` (loadSession, no session list, no images),
+  `session/new`, `session/load` (history replayed as message chunks),
+  `session/prompt` (whole assistant messages as `agent_message_chunk`; the
+  turn's `stopReason`, or a JSON-RPC error for a failed turn),
+  `session/cancel`, `session/set_mode` (the chat's mode presets), and
+  `session/request_permission` for questions from a goal the session runs.
+  Not supported: token streaming, per-session models, client MCP servers,
+  listing sessions.
 
 ## The gateway ops it uses
 
@@ -157,6 +171,9 @@ conversationId?, data }`. The server side is documented in
 - Questions: `listDialogs`, `respondDialog`.
 - The instance: `instanceInfo`, `isConfigured`, `shutdown`.
 - External projects: `listProjects`, `setProjectTrusted`, `setProjectAutonomy`.
+- ACP (`abject acp`): `acpNewSession`, `acpLoadSession`, `acpPrompt`,
+  `acpCancel`, `acpSetMode`, `acpListSessions` (used as a startup probe for
+  an older backend without the bridge).
 - Settings: `getSettingsSchema`, `getSettings`, `setSettings`, `listPresets`,
   `applyPreset`, `savePreset`, `deletePreset`, `listModels`, `listProviders`,
   `connectProvider`,
@@ -167,7 +184,9 @@ conversationId?, data }`. The server side is documented in
 Pushed events: `message`, `titleChanged`, `conversationCreated`,
 `conversationDeleted`, `conversationRenamed`, `conversationOpened`, `dialog`,
 `dialogClosed`, `settingsChanged`, `toast`, and `goalProgress` (with the goal
-event's name in `data.aspect`).
+event's name in `data.aspect`). `acpUpdate` and `acpTurnEnded` go only to the
+connection holding that ACP session; a `dialog` from a goal an ACP session
+runs carries `data.sessionId`.
 
 ## The chat
 

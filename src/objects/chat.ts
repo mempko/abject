@@ -33,6 +33,7 @@ import type { AgentAction } from './agent-abject.js';
 import type { ContentPart } from '../llm/provider.js';
 import { Log } from '../core/timed-log.js';
 import { oneLine, resultText, type ProgressLike } from './goal-tree.js';
+import { TurnTracker, type TurnEnd, type TurnResult } from './chat-turns.js';
 import { parseAbjectUrl, imageMimeForPath } from './widgets/markdown-image-resolver.js';
 import {
   PRIVATE_KEY_PREFIX, PRIVATE_REMEMBER_REFUSAL, PRIVATE_CONVERSATION_UNAVAILABLE, PRIVATE_ATTACHMENT_MAX_BYTES,
@@ -382,6 +383,8 @@ export class Chat extends Abject {
   private goalPaused = false;
   /** Goal the user asked to stop: its failure is their doing, not an error. */
   private stopRequestedGoalId?: string;
+  /** Which turn is running and which wait on a goal: what turnEnded announces. */
+  private turns = new TurnTracker();
   /**
    * The scrum master paused the goal to ask the user a question (ask_user).
    * The next message answers it and auto-resumes the goal, unlike a
@@ -673,6 +676,19 @@ export class Chat extends Abject {
                 payload: { kind: 'object', properties: {
                   active: { kind: 'primitive', primitive: 'boolean' },
                   goalId: { kind: 'primitive', primitive: 'string' },
+                }},
+              },
+              {
+                name: 'turnEnded',
+                description: 'Fires once when a turn of this conversation is over. A turn the agent answered itself ends when its loop finishes; a turn that handed off to a goal ends when that goal does, after the goal outcome message. outcome is completed, cancelled (the person stopped the goal) or failed (error says why); text is the final assistant text. userMessageId is the id (as in messageAdded) of the message that started the turn.',
+                payload: { kind: 'object', properties: {
+                  conversationId: { kind: 'primitive', primitive: 'string' },
+                  turnId: { kind: 'primitive', primitive: 'string' },
+                  outcome: { kind: 'primitive', primitive: 'string' },
+                  text: { kind: 'primitive', primitive: 'string' },
+                  error: { kind: 'primitive', primitive: 'string' },
+                  goalId: { kind: 'primitive', primitive: 'string' },
+                  userMessageId: { kind: 'primitive', primitive: 'string' },
                 }},
               },
               {
@@ -1209,7 +1225,7 @@ export class Chat extends Abject {
       // The window's mode picker (design 9.1) is the person choosing.
       const person = msg.routing.from === this.id
         || (this.windowId !== undefined && msg.routing.from === this.windowId)
-        || await this.isBuiltInCaller(msg.routing.from, ['CliServer']);
+        || await this.isBuiltInCaller(msg.routing.from, ['CliServer', 'AcpBridge']);
       return this.request(request(this.id, broker, 'setMode', { mode, lowerOnly: !person }));
     });
 
@@ -1942,6 +1958,13 @@ export class Chat extends Abject {
     const clearActiveGoal = this.persistActiveGoal(undefined);
     this.removeActivity();
     await this.deliverLateGoalOutcome({ status, result, error, goalId });
+    // The turns that handed off to this goal end with it.
+    const finalText = result && typeof result === 'object' && typeof (result as { text?: unknown }).text === 'string'
+      ? (result as { text: string }).text : resultText(result) ?? '';
+    const turnResult: TurnResult = userStopped ? { outcome: 'cancelled', text: '' }
+      : status === 'completed' ? { outcome: 'completed', text: finalText }
+      : { outcome: 'failed', text: '', error: error ?? 'unknown error' };
+    for (const end of this.turns.goalEnded(goalId, turnResult)) this.emitTurnEnded(end);
     // The person's next message may react to this result. A stop they asked
     // for is their own doing, not a result to react to. Nothing is learned
     // from a private conversation, so it reads no reactions.
@@ -2365,6 +2388,7 @@ export class Chat extends Abject {
         }
         const goalId = this._currentGoalId;
         this._goalCreatedThisTurn = true;
+        if (goalId) this.turns.bindGoal(goalId);
         await this.persistActiveGoal(goalId);
         this.showActivity();
         this.updateActivityHeader('Goal submitted — waiting for progress');
@@ -3282,6 +3306,8 @@ A single successful creation goal is a complete turn. End it with **done**.
     // image-only send, where the image messages were already committed).
     this.turnChoices = undefined;
     const reactingTo = userText ? this.takePendingOutcome() : undefined;
+    let userMessageId: string | undefined;
+    let plainEnd: TurnResult = { outcome: 'failed', text: '', error: 'Unknown error' };
     if (userText) {
       this.markQuestionAnswered();
       const id = uuidv4();
@@ -3289,7 +3315,9 @@ A single successful creation goal is a complete turn. End it with **done**.
       this.appendMessage('user', 'You', userText, false, id);
       this.schedulePersist();
       this.maybeAutoTitle(userText);
+      userMessageId = id;
     }
+    this.turns.begin(uuidv4(), userMessageId);
 
     this.showActivity();
 
@@ -3355,6 +3383,7 @@ A single successful creation goal is a complete turn. End it with **done**.
 
       if (result.success) {
         const text = (result.result as string) ?? '';
+        plainEnd = { outcome: 'completed', text };
         const choices = this.turnChoices;
         this.turnChoices = undefined;
         if (text && choices) {
@@ -3365,6 +3394,7 @@ A single successful creation goal is a complete turn. End it with **done**.
       } else {
         const errorText = (result.error ?? 'Unknown error').slice(0, 200);
         const note = result.maxStepsReached ? ' (step limit reached)' : '';
+        plainEnd = { outcome: 'failed', text: '', error: errorText + note };
         this.postDisplayOnly('error', 'Error', errorText + note);
         this.playEffect('glitch');
         await this.notify(
@@ -3376,6 +3406,7 @@ A single successful creation goal is a complete turn. End it with **done**.
       this._currentTicketId = undefined;
       if (!this._currentGoalId) this.removeActivity();
       const errMsg = err instanceof Error ? err.message : String(err);
+      plainEnd = { outcome: 'failed', text: '', error: errMsg };
       this.postDisplayOnly('error', 'Error', errMsg.slice(0, 200));
       this.playEffect('glitch');
       await this.notify(`Chat error: ${shown(errMsg.slice(0, 80), this.isPrivate)}`, 'error');
@@ -3383,7 +3414,15 @@ A single successful creation goal is a complete turn. End it with **done**.
 
     this.turnPhase = 'idle';
     this.emitGoalActivity();
+    // Idle first, so a listener may send the next message on hearing this.
+    const end = this.turns.finishTurn(plainEnd);
+    if (end) this.emitTurnEnded(end);
     this.checkInvariants();
+  }
+
+  /** Announce that a turn is over (the turnEnded event). */
+  private emitTurnEnded(end: TurnEnd): void {
+    this.changed('turnEnded', { conversationId: this.conversationId ?? '', ...end });
   }
 
   protected override askPrompt(_question: string): string {

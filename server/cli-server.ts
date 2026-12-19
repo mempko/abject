@@ -101,6 +101,20 @@ function dialogView(payload: unknown): Record<string, unknown> {
   return { ...d, ...(options ? { options } : {}) };
 }
 
+/**
+ * Gateway ops for `abject acp` (the Agent Client Protocol agent mode): the
+ * AcpBridge method each calls and the string parameters it passes on. An ACP
+ * sessionId is a conversationId.
+ */
+const ACP_OPS: Readonly<Record<string, { method: string; fields: readonly string[] }>> = {
+  acpNewSession: { method: 'newSession', fields: ['workspaceId', 'cwd', 'title', 'mode'] },
+  acpLoadSession: { method: 'loadSession', fields: ['workspaceId', 'sessionId', 'cwd'] },
+  acpPrompt: { method: 'prompt', fields: ['workspaceId', 'sessionId', 'text'] },
+  acpCancel: { method: 'cancel', fields: ['workspaceId', 'sessionId'] },
+  acpSetMode: { method: 'setMode', fields: ['workspaceId', 'sessionId', 'mode'] },
+  acpListSessions: { method: 'listSessions', fields: ['workspaceId', 'cwd'] },
+};
+
 export class CliServer extends Abject {
   private wsServer: NodeWebSocketServer | null = null;
   private port: number;
@@ -123,6 +137,10 @@ export class CliServer extends Abject {
   private chatManagerToWorkspace: Map<AbjectId, string> = new Map();
   /** NotificationCenter AbjectId -> workspaceId, for routing toast events. */
   private notificationCenterToWorkspace: Map<AbjectId, string> = new Map();
+  /** AcpBridge, the backend half of `abject acp`. */
+  private acpBridgeId?: AbjectId;
+  /** ACP sessionId (a conversationId) -> the terminal client that opened or loaded it. */
+  private acpOwners: Map<string, CliSession> = new Map();
 
   constructor(args: CliServerArgs) {
     super({
@@ -226,7 +244,7 @@ export class CliServer extends Abject {
     // first answer wins, on a desktop or here; the rest see dialogClosed).
     this.on('dialogOpened', async (msg: AbjectMessage) => {
       if (!(await this.fromDialogBroker(msg))) return;
-      this.broadcast({ event: 'dialog', workspaceId: '', data: dialogView(msg.payload) });
+      this.broadcast({ event: 'dialog', workspaceId: '', data: await this.withAcpSession(dialogView(msg.payload)) });
     });
 
     this.on('dialogClosed', async (msg: AbjectMessage) => {
@@ -259,12 +277,27 @@ export class CliServer extends Abject {
         });
       });
     }
+
+    // ACP sessions: the bridge's events go only to the terminal holding the session.
+    for (const aspect of ['acpUpdate', 'acpTurnEnded'] as const) {
+      this.on(aspect, (msg: AbjectMessage) => {
+        if (!this.acpBridgeId || msg.routing.from !== this.acpBridgeId) return;
+        const data = (msg.payload ?? {}) as { sessionId?: string; workspaceId?: string };
+        if (!data.sessionId) return;
+        const owner = this.acpOwners.get(data.sessionId);
+        if (owner) this.sendTo(owner, { event: aspect, workspaceId: data.workspaceId ?? '', conversationId: data.sessionId, data });
+      });
+    }
   }
 
   protected override async onInit(): Promise<void> {
     // Questions to the person reach us from DialogBroker once the bootstrap
     // registers this object as a responder; nothing to subscribe to here.
     this.dialogBrokerId = await this.discoverDep('DialogBroker') ?? undefined;
+
+    // ACP sessions (`abject acp`): the bridge's turn events come here.
+    this.acpBridgeId = await this.discoverDep('AcpBridge') ?? undefined;
+    if (this.acpBridgeId) this.send(request(this.id, this.acpBridgeId, 'addDependent', {}));
 
     // Settings changes, so an open settings view repaints whoever made them.
     const settingsManagerId = await this.discoverDep('SettingsManager');
@@ -352,6 +385,12 @@ export class CliServer extends Abject {
       const watched = [...session.watches];
       session.watches.clear();
       for (const key of watched) this.releaseWatchIfUnused(key);
+      for (const [sessionId, owner] of this.acpOwners) {
+        if (owner !== session) continue;
+        this.acpOwners.delete(sessionId);
+        // A harness that went away takes its running prompt with it.
+        if (this.acpBridgeId) this.send(request(this.id, this.acpBridgeId, 'cancel', { sessionId }));
+      }
       log.info(`Terminal client disconnected (${this.clients.size} remaining)`);
     });
   }
@@ -442,6 +481,15 @@ export class CliServer extends Abject {
       case 'chatMode':
         return this.opChatMode(session, this.str(params, 'workspaceId'), this.str(params, 'conversationId'),
           typeof params.mode === 'string' && params.mode.trim() ? params.mode.trim() : undefined);
+      // ── ACP sessions (`abject acp`): sessionId is the conversationId ──
+      case 'acpNewSession':
+      case 'acpLoadSession':
+      case 'acpPrompt':
+      case 'acpCancel':
+      case 'acpSetMode':
+      case 'acpListSessions':
+        return this.opAcp(session, op, params);
+
       case 'respondDialog': {
         // DialogBroker takes answers only from the surfaces registered at
         // boot, this object among them.
@@ -871,6 +919,40 @@ export class CliServer extends Abject {
         dependsOn: Array.isArray(t.fields?.dependsOn) ? (t.fields.dependsOn as string[]) : undefined,
       })),
     };
+  }
+
+  /**
+   * An `abject acp` op, passed to AcpBridge. The terminal that opens, loads
+   * or prompts a session receives its acpUpdate/acpTurnEnded events.
+   */
+  private async opAcp(session: CliSession, op: string, params: Record<string, unknown>): Promise<unknown> {
+    const spec = ACP_OPS[op];
+    contractRequire(spec !== undefined, `unknown ACP op ${op}`);
+    const before = this.acpBridgeId;
+    this.acpBridgeId = await this.resolveDep('AcpBridge', this.acpBridgeId);
+    if (!this.acpBridgeId) throw new Error('ACP is not available on this backend');
+    if (this.acpBridgeId !== before) this.send(request(this.id, this.acpBridgeId, 'addDependent', {}));
+    const payload: Record<string, string> = {};
+    for (const f of spec.fields) {
+      const v = params[f];
+      if (typeof v === 'string' && v !== '') payload[f] = v;
+    }
+    // Claim the session first: a prompt's end may arrive before its reply does.
+    if (payload.sessionId && op !== 'acpCancel') this.acpOwners.set(payload.sessionId, session);
+    const timeout = op === 'acpNewSession' || op === 'acpLoadSession' ? 60000 : 30000;
+    const result = await this.request<unknown>(request(this.id, this.acpBridgeId, spec.method, payload), timeout);
+    const sessionId = (result as { sessionId?: unknown } | null)?.sessionId;
+    if (typeof sessionId === 'string' && op !== 'acpCancel') this.acpOwners.set(sessionId, session);
+    return result;
+  }
+
+  /** A dialog from a goal an ACP session runs names that session, so `abject acp` can put it to its client. */
+  private async withAcpSession(view: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const goalId = typeof view.goalId === 'string' ? view.goalId : '';
+    if (!goalId || !this.acpBridgeId || this.acpOwners.size === 0) return view;
+    const found = await this.request<{ sessionId?: string } | null>(
+      request(this.id, this.acpBridgeId, 'sessionForGoal', { goalId }), 5000).catch(() => null);
+    return found?.sessionId ? { ...view, sessionId: found.sessionId } : view;
   }
 
   /** Accept dialog events only from DialogBroker itself. */
