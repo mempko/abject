@@ -23,6 +23,8 @@ import {
   extractSelectionText,
   normalizeSelection,
   scanMouseMode,
+  scanMouseMotion,
+  shouldReportMotion,
   scanCursorKeyMode,
   partialModeTail,
   type TerminalScreen,
@@ -372,4 +374,21 @@ test('mouse reporting follows the program and encodes as SGR reports', () => {
   assert.equal(encodeMouse('wheel', 0, 0, 0, {}, -1), '\x1b[<64;1;1M');
   assert.equal(encodeMouse('wheel', 0, 0, 0, {}, 1), '\x1b[<65;1;1M');
   assert.equal(encodeMouse('down', 0, 0, 0, { ctrl: true }), '\x1b[<16;1;1M');
+});
+
+test('mouse motion follows the mode the program set and is reported only when asked', () => {
+  // Claude Code's startup, seen raw (without tmux): every motion is asked for.
+  assert.equal(scanMouseMotion('none', '\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h'), 'any');
+  assert.equal(scanMouseMotion('none', '\x1b[?1002h'), 'button', 'button-event tracking reports drags');
+  assert.equal(scanMouseMotion('any', '\x1b[?1000h'), 'none', 'press-only tracking reports no motion');
+  assert.equal(scanMouseMotion('any', '\x1b[?1003l'), 'none', 'giving up the mode stops motion');
+  assert.equal(scanMouseMotion('button', 'plain output'), 'button', 'nothing changes without a mode');
+
+  assert.equal(shouldReportMotion('none', true), false);
+  assert.equal(shouldReportMotion('button', false), false, 'hovering is not a drag');
+  assert.equal(shouldReportMotion('button', true), true);
+  assert.equal(shouldReportMotion('any', false), true);
+
+  assert.equal(encodeMouse('move', 3, 9, 4), '\x1b[<35;10;5M', 'motion with no button held is button 3, not a left drag');
+  assert.equal(encodeMouse('move', 0, 9, 4), '\x1b[<32;10;5M', 'motion with the left button held');
 });

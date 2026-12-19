@@ -524,6 +524,30 @@ export function scanMouseMode(current: boolean, text: string): boolean {
   return mode;
 }
 
+/** Which pointer motion the running program asked to hear about. */
+export type MouseMotion = 'none' | 'button' | 'any';
+
+/**
+ * Track which motion the running program asked for. As in xterm, the mouse
+ * modes replace one another: ?1000h reports presses only, ?1002h adds motion
+ * while a button is held, ?1003h adds every motion, and resetting any of them
+ * turns reporting off.
+ */
+export function scanMouseMotion(current: MouseMotion, text: string): MouseMotion {
+  const re = /\x1b\[\?(1000|1002|1003)([hl])/g;
+  let motion = current;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    motion = match[2] === 'l' ? 'none' : match[1] === '1003' ? 'any' : match[1] === '1002' ? 'button' : 'none';
+  }
+  return motion;
+}
+
+/** Whether a pointer move is reported under the program's motion mode. */
+export function shouldReportMotion(motion: MouseMotion, buttonHeld: boolean): boolean {
+  return motion === 'any' || (motion === 'button' && buttonHeld);
+}
+
 /**
  * Track DECCKM (DEC private mode 1, application cursor keys) from the
  * program's output. A full or soft reset (ESC c, ESC [ ! p) returns to
@@ -638,7 +662,7 @@ interface TerminalWindowState {
   /** The emulator revision drawn per tab, so an unchanged session costs no draw. */
   revisions: Map<string, number>;
   /** Mouse-mode tracking is per session: each program asks for itself. */
-  mouse: Map<string, { tracking: boolean; appCursor: boolean; offset: number }>;
+  mouse: Map<string, { tracking: boolean; motion: MouseMotion; appCursor: boolean; offset: number }>;
 
   shellCwd?: string;
 
@@ -656,6 +680,14 @@ interface TerminalWindowState {
   repaintTimer?: ReturnType<typeof setTimeout>;
   drawInFlight: boolean;
   drawQueued: boolean;
+
+  /** The button held while the shown program tracks the mouse (SGR number). */
+  mouseButton?: number;
+  /** The cell the last mouse report named, so motion inside one cell is not repeated. */
+  lastMotionCell?: { col: number; row: number };
+  /** At most one motion report is in flight; the newest waiting one replaces older ones. */
+  motionInFlight: boolean;
+  pendingMotion?: string;
 }
 
 export class TerminalView extends Abject {
@@ -875,6 +907,7 @@ export class TerminalView extends Abject {
       rows: 24,
       dragging: false,
       drawInFlight: false,
+      motionInFlight: false,
       drawQueued: false,
     };
   }
@@ -1688,6 +1721,11 @@ export class TerminalView extends Abject {
     return win.mouse.get(sessionId)?.tracking ?? false;
   }
 
+  private mouseMotionFor(win: TerminalWindowState, sessionId: string | undefined): MouseMotion {
+    if (!sessionId) return 'none';
+    return win.mouse.get(sessionId)?.motion ?? 'none';
+  }
+
   /** The key modes the window's shown program asked for. */
   private keyModesFor(win: TerminalWindowState): KeyModes {
     const tab = activeTab(win.tabs);
@@ -1825,6 +1863,29 @@ export class TerminalView extends Abject {
     catch (err) { log.warn('typing into the terminal failed', err); }
   }
 
+  /**
+   * Send one mouse-motion report without holding up the input handler. While a
+   * report is in flight only the newest one waits behind it; older ones are
+   * superseded, the way a terminal coalesces motion it has not delivered yet.
+   */
+  private sendMotion(win: TerminalWindowState, bytes: string): void {
+    if (win.motionInFlight) { win.pendingMotion = bytes; return; }
+    win.motionInFlight = true;
+    void (async () => {
+      try {
+        let next: string | undefined = bytes;
+        while (next !== undefined) {
+          win.pendingMotion = undefined;
+          await this.type(win, next);
+          next = win.pendingMotion as string | undefined;
+        }
+      } finally {
+        win.motionInFlight = false;
+        win.pendingMotion = undefined;
+      }
+    })();
+  }
+
   private async onPaste(win: TerminalWindowState, payload: InputPayload): Promise<void> {
     if (payload.image !== undefined) {
       await this.pasteImage(win, payload.image, payload.name, payload.mimeType);
@@ -1926,8 +1987,26 @@ export class TerminalView extends Abject {
     }
 
     if (tracking) {
-      const kind = payload.type === 'mousedown' ? 'down' : payload.type === 'mouseup' ? 'up' : 'move';
-      await this.type(win, encodeMouse(kind, button, col, row, mods));
+      if (payload.type === 'mousedown' || payload.type === 'mouseup') {
+        // A press or release supersedes any motion still waiting to go out.
+        win.pendingMotion = undefined;
+        win.mouseButton = payload.type === 'mousedown' ? (button & 3) : undefined;
+        win.lastMotionCell = { col, row };
+        await this.type(win, encodeMouse(payload.type === 'mousedown' ? 'down' : 'up', button, col, row, mods));
+        return;
+      }
+      // Motion: only what the program's mode asks for, once per cell, and never
+      // more than one write in flight. Claude Code asks for any-event tracking
+      // (?1003h); answering every pointer pixel with its own awaited write, as
+      // a left-button drag, queued keys and repaints behind the flood and froze
+      // the window. Under tmux the mode never reached this view.
+      const motion = this.mouseMotionFor(win, activeTab(win.tabs)?.sessionId);
+      if (!shouldReportMotion(motion, win.mouseButton !== undefined)) return;
+      const last = win.lastMotionCell;
+      if (last && last.col === col && last.row === row) return;
+      win.lastMotionCell = { col, row };
+      // Motion with no button held is SGR button 3 (code 35), not a drag.
+      this.sendMotion(win, encodeMouse('move', win.mouseButton ?? 3, col, row, mods));
       return;
     }
 
@@ -2002,7 +2081,7 @@ export class TerminalView extends Abject {
   private async refreshMouseMode(win: TerminalWindowState): Promise<void> {
     const tab = activeTab(win.tabs);
     if (!tab) return;
-    const state = win.mouse.get(tab.sessionId) ?? { tracking: false, appCursor: false, offset: 0 };
+    const state = win.mouse.get(tab.sessionId) ?? { tracking: false, motion: 'none' as MouseMotion, appCursor: false, offset: 0 };
     try {
       const reply = await this.request<{ text: string; nextOffset: number }>(
         request(this.id, tab.sessionId as AbjectId, 'readOutput', { offset: state.offset, length: MOUSE_SCAN_CHARS }),
@@ -2013,6 +2092,7 @@ export class TerminalView extends Abject {
       const seen = reply.text.slice(0, reply.text.length - tail);
       win.mouse.set(tab.sessionId, {
         tracking: scanMouseMode(state.tracking, seen),
+        motion: scanMouseMotion(state.motion, seen),
         appCursor: scanCursorKeyMode(state.appCursor, seen),
         offset: reply.nextOffset - tail,
       });
