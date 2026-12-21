@@ -266,6 +266,20 @@ export function composeTerminalFrame(screen: TerminalScreen | undefined, opts: F
 
   const rows = screen?.screen ?? [];
   if (!screen || !screen.ready || rows.length === 0) {
+    if (screen?.screenError) {
+      commands.push({
+        type: 'text',
+        surfaceId: 'c',
+        params: {
+          text: `Terminal screen emulator error: ${screen.screenError}`,
+          x: opts.cellW,
+          y: opts.cellH * 1.5,
+          fill: baseFg,
+          font: fontFor(opts, false, false),
+          baseline: 'middle',
+        },
+      });
+    }
     ensure(commands[0].type === 'clear', 'every frame opens with a clear');
     return commands;
   }

@@ -598,9 +598,17 @@ export class TerminalSession extends Abject {
       this.authorize(msg);
       const { delta } = msg.payload as { delta?: number };
       const rows = Math.trunc(delta ?? 0);
-      if (rows !== 0) { this.term?.scrollBy(rows); this.textCache = undefined; }
-      const cursor = this.term?.snapshot().cursor ?? null;
-      return { success: true, scrolled: rows, cursor };
+      if (!this.term || this.screenError) {
+        return { success: false, scrolled: 0, cursor: null, ...(this.screenError ? { screenError: this.screenError } : {}) };
+      }
+      try {
+        if (rows !== 0) { this.term.scrollBy(rows); this.textCache = undefined; }
+        const cursor = this.term.snapshot().cursor ?? null;
+        return { success: true, scrolled: rows, cursor };
+      } catch (err) {
+        this.screenError = message(err);
+        return { success: false, scrolled: 0, cursor: null, screenError: this.screenError };
+      }
     });
     this.on('readOutput', (msg: AbjectMessage) => {
       this.authorize(msg);
@@ -709,14 +717,18 @@ export class TerminalSession extends Abject {
   }
 
   private applyResize(cols?: number, rows?: number): void {
-    const nextCols = Math.max(2, Math.min(MAX_COLS, Math.trunc(cols ?? this.cols)));
-    const nextRows = Math.max(2, Math.min(MAX_ROWS, Math.floor(MAX_SCREEN_CELLS / nextCols), Math.trunc(rows ?? this.rows)));
+    const rawCols = typeof cols === 'number' && Number.isFinite(cols) ? Math.trunc(cols) : this.cols;
+    const rawRows = typeof rows === 'number' && Number.isFinite(rows) ? Math.trunc(rows) : this.rows;
+    const nextCols = Math.max(2, Math.min(MAX_COLS, rawCols));
+    const nextRows = Math.max(2, Math.min(MAX_ROWS, Math.floor(MAX_SCREEN_CELLS / nextCols), rawRows));
     if (nextCols === this.cols && nextRows === this.rows) return;
     this.cols = nextCols;
     this.rows = nextRows;
     this.textCache = undefined;
     try { this.proc?.resize(nextCols, nextRows); } catch { /* exiting */ }
-    try { this.term?.resize(nextCols, nextRows); } catch { /* disposed */ }
+    if (this.term && !this.screenError) {
+      try { this.term.resize(nextCols, nextRows); } catch (err) { this.screenError = message(err); }
+    }
     this.checkInvariants();
     this.changed('resize', { sessionId: this.id, cols: nextCols, rows: nextRows });
   }
@@ -773,10 +785,34 @@ export class TerminalSession extends Abject {
   /** The visible screen, in the form the view paints: styled cells, a cursor, a palette. */
   private screenPayload(): Record<string, unknown> {
     this.seq += 1;
-    if (!this.term) {
-      return { sessionId: this.id, seq: this.seq, cols: this.cols, rows: this.rows, ready: false, screenError: this.screenError };
+    if (!this.term || this.screenError) {
+      return {
+        sessionId: this.id,
+        seq: this.seq,
+        ...(this.screenError ? { revision: -1 } : {}),
+        cols: this.cols,
+        rows: this.rows,
+        ready: false,
+        screenError: this.screenError,
+        exitCode: this.exitCode,
+      };
     }
-    const snapshot = this.term.snapshot();
+    let snapshot;
+    try {
+      snapshot = this.term.snapshot();
+    } catch (err) {
+      this.screenError = message(err);
+      return {
+        sessionId: this.id,
+        seq: this.seq,
+        revision: -1,
+        cols: this.cols,
+        rows: this.rows,
+        ready: false,
+        screenError: this.screenError,
+        exitCode: this.exitCode,
+      };
+    }
     this.title = snapshot.title;
     const palette = snapshot.palette;
     const rows: RowPayload[] = snapshot.rows.map(row => this.rowPayload(row, palette));

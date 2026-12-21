@@ -392,3 +392,19 @@ test('mouse motion follows the mode the program set and is reported only when as
   assert.equal(encodeMouse('move', 3, 9, 4), '\x1b[<35;10;5M', 'motion with no button held is button 3, not a left drag');
   assert.equal(encodeMouse('move', 0, 9, 4), '\x1b[<32;10;5M', 'motion with the left button held');
 });
+
+test('composeTerminalFrame shows screenError when the emulator failed', () => {
+  const commands = composeTerminalFrame({
+    sessionId: 'sess-1',
+    seq: 1,
+    revision: -1,
+    ready: false,
+    cols: 80,
+    rows: 24,
+    screen: [],
+    cursor: null,
+    screenError: 'unreachable',
+  }, FRAME_OPTS);
+  assert.equal(commands[0].type, 'clear');
+  assert.match(paintedText(commands), /unreachable/);
+});

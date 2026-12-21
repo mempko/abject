@@ -149,3 +149,43 @@ test('a terminal session answers only its owner, and close is safe to repeat', a
     await session.close();
   }
 });
+
+test('a terminal session survives emulator traps on screen, scroll and resize, and ignores non-finite resize values', async () => {
+  const bus = new MessageBus();
+  const owner = new Client('TerminalOwner'); await owner.init(bus);
+  const session = await openSession(bus, owner.id, process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+  try {
+    // Non-finite resize values keep the session's current valid grid instead of breaking invariants.
+    const kept = await owner.callTo<{ cols: number; rows: number }>(session.id, 'resize', { cols: Number.NaN, rows: Number.POSITIVE_INFINITY });
+    assert.deepEqual({ cols: kept.cols, rows: kept.rows }, { cols: 80, rows: 24 });
+
+    // Simulate a libghostty-vt WASM trap (`RuntimeError: unreachable`) inside snapshot()/resize()/scrollBy().
+    const term = (session as unknown as { term?: { snapshot: () => never; scrollBy: () => never; resize: () => never } }).term;
+    assert.ok(term, 'session holds an emulator instance');
+    let snapshotCalls = 0;
+    const trap = (): never => { throw new WebAssembly.RuntimeError('unreachable'); };
+    term.snapshot = () => { snapshotCalls += 1; return trap(); };
+    term.scrollBy = trap;
+    term.resize = trap;
+
+    const firstScreen = await owner.callTo<{ ready: boolean; revision?: number; screenError?: string }>(session.id, 'screen');
+    assert.equal(firstScreen.ready, false);
+    assert.equal(firstScreen.revision, -1);
+    assert.match(firstScreen.screenError ?? '', /unreachable/);
+
+    // Subsequent screen/scroll/resize calls stay guarded and never hit the dead emulator again.
+    const secondScreen = await owner.callTo<{ ready: boolean; revision?: number; screenError?: string }>(session.id, 'screen');
+    assert.equal(secondScreen.ready, false);
+    assert.equal(secondScreen.revision, -1);
+    assert.equal(snapshotCalls, 1, 'dead emulator is not polled again after failing');
+
+    const scrolled = await owner.callTo<{ success: boolean; screenError?: string }>(session.id, 'scroll', { delta: -5 });
+    assert.equal(scrolled.success, false);
+    assert.match(scrolled.screenError ?? '', /unreachable/);
+
+    const resized = await owner.callTo<{ success: boolean; cols: number; rows: number }>(session.id, 'resize', { cols: 90, rows: 30 });
+    assert.deepEqual({ success: resized.success, cols: resized.cols, rows: resized.rows }, { success: true, cols: 90, rows: 30 });
+  } finally {
+    await session.close();
+  }
+});
