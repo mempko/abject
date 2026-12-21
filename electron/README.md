@@ -29,6 +29,9 @@ desktop edition of the Node backend (compiled to `dist-server/` by
 ## Files
 
 - **main.ts**: the main process.
+  - Starts Electron's `crashReporter` locally (`uploadToServer: false`) so native
+    crashes write Crashpad minidumps to `app.getPath('crashDumps')` instead of
+    vanishing silently when Linux `apport` skips AppImage FUSE mounts.
   - Sets `ELECTRON_PACKAGED=1` (compiled workers, no dev-client origin), and
     `ABJECTS_DATA_DIR` to `defaultDataDir()` unless set, the same directory
     the `abject` command uses, so the app and the terminal share workspaces.

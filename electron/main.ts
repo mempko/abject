@@ -8,7 +8,7 @@
  * WebSocket, and localStorage).
  */
 
-import { app, BrowserWindow, dialog, Menu, shell } from 'electron';
+import { app, BrowserWindow, crashReporter, dialog, Menu, shell } from 'electron';
 import * as path from 'node:path';
 import * as http from 'node:http';
 import * as fs from 'node:fs';
@@ -24,6 +24,12 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // Signal packaged mode so NodeWorkerAdapter loads compiled JS workers
 process.env.ELECTRON_PACKAGED = '1';
+
+// Write local Crashpad minidumps on native crashes (uploadToServer: false —
+// nothing leaves this machine). AppImage mounts make Linux apport drop core
+// dumps ("executable was modified after program start"), so without Crashpad
+// a main-process SIGSEGV leaves no stack trace at all.
+crashReporter.start({ productName: 'Abject', uploadToServer: false });
 
 // A closed stdout must not become a modal error dialog.
 //
