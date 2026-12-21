@@ -1744,8 +1744,8 @@ export class PermissionBroker extends Abject {
     // the command analysis, not in a log line the person never reads.
     if (req.description) detail.unshift(`Scope      ${req.description}`);
 
-    // Design 9.4: name the grant chain behind the question, and offer to raise
-    // this chat's mode or to stop the task the request came from.
+    // Design 9.4: name the grant chain behind the question, and offer to switch
+    // this chat to Unattended or to stop the task the request came from.
     const chatGrant = ctx.grant
       ? this.modeGrants.chain(ctx.grant).find(x => x.conversationId !== undefined && x.taskId === undefined)
       : undefined;
@@ -1756,7 +1756,7 @@ export class PermissionBroker extends Abject {
         `Effective mode  ${modeLabel(this.modeGrants.effective(ctx.grant))}`,
       );
       const grantOptions: PromptGroup['options'] = [];
-      if (chatGrant && this.modeGrants.live(chatGrant)) grantOptions.push({ id: 'grant_switch_auto', label: 'Switch this chat to Auto', tone: 'good' });
+      if (chatGrant && this.modeGrants.live(chatGrant)) grantOptions.push({ id: 'grant_switch_unattended', label: 'Switch this chat to Unattended', tone: 'good' });
       if (ctx.grant.taskId !== undefined) grantOptions.push({ id: 'grant_deny_stop', label: 'Deny and stop this task', tone: 'bad' });
       if (grantOptions.length > 0) groups.push({ label: 'This chat’s grant', options: grantOptions });
     }
@@ -1779,15 +1779,15 @@ export class PermissionBroker extends Abject {
     });
     const offered = groups.flatMap(g => g.options.map(o => o.id));
     if (!answer.answered || !answer.confirmed || !answer.option || !offered.includes(answer.option)) return 'deny';
-    if (answer.option === 'grant_switch_auto' && chatGrant) {
-      // The person raised the chat's mode; the store still holds it to the ceiling.
-      const r = this.modeGrants.setMode(chatGrant.id, chatGrant.holder, 'auto');
+    if (answer.option === 'grant_switch_unattended' && chatGrant) {
+      // The person switched the chat to Unattended; the store still holds it to the ceiling.
+      const r = this.modeGrants.setMode(chatGrant.id, chatGrant.holder, 'unattended');
       if (r.ok) await this.grantsChanged();
       else {
         // Told to the person, not only logged: they picked an option that did not happen.
-        log.warn(`could not switch the chat to Auto: ${r.error}`);
+        log.warn(`could not switch the chat to Unattended: ${r.error}`);
         this.notifyPerson('Chat mode not changed',
-          `This chat could not be switched to Auto: ${r.error}. Only this one request was allowed; the chat stays at ${modeLabel(this.modeGrants.effective(chatGrant))}.`,
+          `This chat could not be switched to Unattended: ${r.error}. Only this one request was allowed; the chat stays at ${modeLabel(this.modeGrants.effective(chatGrant))}.`,
           req.taskId);
       }
       return 'accept_once';

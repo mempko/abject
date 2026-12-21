@@ -343,8 +343,9 @@ Decision records and receipts carry the basis (`grant` or `person`) and the
 grant chain. A question asked under a grant adds *Authorized by* (the chain
 with each mode) and *Effective mode*, and a *This chat's grant* group:
 
-- **Switch this chat to Auto** (a live chat grant is in the chain): raises the
-  chat's grant to Auto, still held to its ceiling, and allows this request.
+- **Switch this chat to Unattended** (a live chat grant is in the chain):
+  switches the chat's grant to Unattended so no further permission dialogs
+  appear for this chat, still held to its ceiling, and allows this request.
   If the broker refuses, the request is allowed once and a *Chat mode not
   changed* notice tells the person why.
 - **Deny and stop this task** (the caller holds a task grant): revokes that

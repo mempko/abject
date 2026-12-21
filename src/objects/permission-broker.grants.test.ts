@@ -388,7 +388,7 @@ test('a prompt under a grant shows the chain and grant options; the answer is re
     assert.match(spec, /Authorized by/);
     assert.match(spec, /Effective mode/);
     assert.match(spec, /grant_deny_stop/, 'a task grant offers deny-and-stop');
-    assert.match(spec, /grant_switch_auto/, 'a chat grant in the chain offers switch-to-Auto');
+    assert.match(spec, /grant_switch_unattended/, 'a chat grant in the chain offers switch-to-Unattended');
 
     assert.equal(r.decision, 'deny');
     const rec = await recordFor(f, 'asked-write.txt');

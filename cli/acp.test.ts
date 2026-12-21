@@ -247,6 +247,11 @@ test('prompt content and dialog options translate as documented', () => {
     { type: 'image', data: 'AA==', mimeType: 'image/png' },
   ]), 'Read this\n\n[a.ts](file:///work/a.ts)\n\nfile:///work/b.txt:\n```\nhi\n```');
   assert.deepEqual(permissionOptions({ kind: 'prompt', title: 'Name?' }), []);
-  assert.deepEqual(permissionOptions({ kind: 'options', options: [{ id: 'grant_deny_stop', label: 'Deny and stop this task', tone: 'bad' }] }),
-    [{ optionId: 'grant_deny_stop', name: 'Deny and stop this task', kind: 'reject_once' }]);
+  assert.deepEqual(permissionOptions({ kind: 'options', options: [
+    { id: 'grant_switch_unattended', label: 'Switch this chat to Unattended', tone: 'good' },
+    { id: 'grant_deny_stop', label: 'Deny and stop this task', tone: 'bad' },
+  ] }), [
+    { optionId: 'grant_switch_unattended', name: 'Switch this chat to Unattended', kind: 'allow_always' },
+    { optionId: 'grant_deny_stop', name: 'Deny and stop this task', kind: 'reject_once' },
+  ]);
 });

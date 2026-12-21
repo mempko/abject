@@ -2,7 +2,7 @@
  * The approval dialog's grant options against a real PermissionBroker:
  * "Deny and stop this task" must stop the work through the objects that own
  * it (GoalManager.stopGoal for a goal task, AgentAbject.cancelTask otherwise),
- * and a refused "Switch this chat to Auto" must be told to the person. Each
+ * and a refused "Switch this chat to Unattended" must be told to the person. Each
  * effect is proven where it lands: the owner stub records the stop call it
  * received, listGrants shows the revocation, and the dialog stub records the
  * notice the person was shown.
@@ -108,9 +108,11 @@ test('an agent tool call under a Manual task grant reaches the dialog with both 
     const r = await askWrite(f, 'reach.txt');
     assert.equal(r.decision, 'deny');
     assert.equal(f.asked.length, 1, 'the person was asked');
-    const ids = (f.asked[0].groups as Array<{ options: Array<{ id: string }> }>).flatMap(g => g.options.map(o => o.id));
+    const options = (f.asked[0].groups as Array<{ options: Array<{ id: string; label: string }> }>).flatMap(g => g.options);
+    const ids = options.map(o => o.id);
     assert.ok(ids.includes('grant_deny_stop'));
-    assert.ok(ids.includes('grant_switch_auto'));
+    assert.ok(ids.includes('grant_switch_unattended'));
+    assert.equal(options.find(o => o.id === 'grant_switch_unattended')?.label, 'Switch this chat to Unattended');
     assert.equal(f.asked[0].taskId, 't1');
   } finally { await f.stop(); }
 });
@@ -159,34 +161,35 @@ test('Deny and stop that cannot stop the task tells the person', async () => {
   } finally { await f.stop(); }
 });
 
-test('a refused Switch to Auto allows this request once and tells the person', async () => {
+test('a refused Switch to Unattended allows this request once and tells the person', async () => {
   const f = await fixture();
   try {
-    // A workspace ceiling of Manual: the chat cannot be raised to Auto.
+    // A workspace ceiling of Manual: the chat cannot be switched to Unattended (reach edit exceeds read).
     const root = await f.settings.call(f.broker.id, 'grantMode', { workspaceId: WS, mode: 'manual', ceiling: 'manual' });
     assert.equal(root.success, true, root.error);
     const { chatId } = await chain(f, 'manual');
     const before = (await f.grant(chatId)).mode;
-    f.answers.push({ answered: true, confirmed: true, option: 'grant_switch_auto' });
+    f.answers.push({ answered: true, confirmed: true, option: 'grant_switch_unattended' });
     const r = await askWrite(f, 'switch-refused.txt');
     assert.equal(r.decision, 'accept_once');
     assert.deepEqual((await f.grant(chatId)).mode, before, 'the chat mode did not move');
     assert.ok(await until(() => f.asked.length >= 2), 'the refusal was shown to the person');
     assert.equal(f.asked[1].title, 'Chat mode not changed');
-    assert.match(String(f.asked[1].message), /could not be switched to Auto/);
+    assert.match(String(f.asked[1].message), /could not be switched to Unattended/);
   } finally { await f.stop(); }
 });
 
-test('an accepted Switch to Auto raises the chat grant and shows no notice', async () => {
+test('an accepted Switch to Unattended switches the chat grant and suppresses further dialogs', async () => {
   const f = await fixture();
   try {
     const { chatId } = await chain(f, 'manual');
-    f.answers.push({ answered: true, confirmed: true, option: 'grant_switch_auto' });
+    f.answers.push({ answered: true, confirmed: true, option: 'grant_switch_unattended' });
     const r = await askWrite(f, 'switch-ok.txt');
     assert.equal(r.decision, 'accept_once');
     const g = await f.grant(chatId);
-    assert.notEqual(g.mode.reach, 'read', `chat moved off Manual (now ${JSON.stringify(g.mode)})`);
+    assert.deepEqual(g.mode, { reach: 'edit', beyond: 'deny', readOnly: false }, `chat switched to Unattended (now ${JSON.stringify(g.mode)})`);
+    await askWrite(f, 'after-unattended.txt');
     await new Promise(res => setTimeout(res, 100));
-    assert.equal(f.asked.length, 1, 'no refusal notice');
+    assert.equal(f.asked.length, 1, 'no further security dialog and no refusal notice');
   } finally { await f.stop(); }
 });

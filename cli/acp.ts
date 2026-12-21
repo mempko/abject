@@ -132,7 +132,7 @@ export function permissionKind(id: string, tone?: string): PermissionKind {
   if (id === 'deny' || id === 'grant_deny_stop') return 'reject_once';
   if (id.startsWith('deny_')) return 'reject_always';
   if (id === 'accept_once' || id === 'ok' || id === 'approve_rule_change') return 'allow_once';
-  if (id.startsWith('accept_') || id === 'grant_switch_auto') return 'allow_always';
+  if (id.startsWith('accept_') || id === 'grant_switch_unattended') return 'allow_always';
   return tone === 'bad' ? 'reject_once' : 'allow_once';
 }
 
