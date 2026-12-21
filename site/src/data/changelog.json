@@ -1,5 +1,19 @@
 [
   {
+    "version": "0.16.24",
+    "date": "2026-12-21",
+    "title": "Steadier Terminals, Clearer Crash Reports",
+    "summary": "This release makes the terminal harder to break and gives the desktop app a local record when something crashes at the native level. It also changes the chat permission dialog so you can switch to Unattended from there.",
+    "highlights": [
+      "The chat permission dialog now offers Unattended as its grant action",
+      "The desktop app now writes a minidump to your own machine when it crashes natively, so there is something concrete to look at when diagnosing the problem"
+    ],
+    "fixes": [
+      "The terminal now survives internal emulator crashes",
+      "The terminal now guards against invalid sizes when it is resized"
+    ]
+  },
+  {
     "version": "0.16.23",
     "date": "2026-12-19",
     "title": "Editors Can Talk to Your Abjects",
