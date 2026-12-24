@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, appendFile, rm } from 'node:fs/promises';
+import { mkdtemp, realpath, mkdir, writeFile, appendFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Abject, type MessageHandlerFn } from '../core/abject.js';
@@ -41,7 +41,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 async function until(predicate: () => boolean) { for (let i = 0; i < 100 && !predicate(); i++) await tick(); assert(predicate()); }
 
 test('live logs and runtime state do not invalidate verification; source edits and explicitly included files do', async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'abject-verification-'));
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'abject-verification-')));
   const f = await fixture();
   try {
     await mkdir(path.join(dir, '.abjects')); await mkdir(path.join(dir, 'dist'));
@@ -211,7 +211,7 @@ test('stopping a goal does not launch an automatic learning review', async () =>
 });
 
 test('a task writes a structured verification receipt beside its narrative report', async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'abject-receipt-'));
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'abject-receipt-')));
   const f = await fixture();
   try {
     await writeFile(path.join(dir, 'source.ts'), 'original');

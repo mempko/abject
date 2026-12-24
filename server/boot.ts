@@ -89,6 +89,7 @@ import { SecretsVault } from '../src/objects/secrets-vault.js';
 import { Packages } from '../src/objects/packages.js';
 import { InstanceInfo, instanceReport, type InstanceInfoSource } from '../src/objects/instance-info.js';
 import { Crypto } from '../src/objects/capabilities/crypto.js';
+import { adoptLoginPath } from './login-path.js';
 import { abjectVersion } from './version.js';
 import { OAuthHelper } from '../src/objects/oauth-helper.js';
 import type { UITransportLike } from '../src/network/webrtc-ui-transport.js';
@@ -241,6 +242,10 @@ export async function bootServer(options: BootOptions): Promise<void> {
   // files and ports does not fail cleanly.
   const dataDirAbs = path.resolve(DATA_DIR);
   await assertNoOtherBackend(dataDirAbs);
+
+  // Before any worker thread copies the environment: an app opened from the
+  // Dock, or a login service, starts without the person's own PATH.
+  await adoptLoginPath();
 
   // Read API keys from environment
   const anthropicKey = process.env.ANTHROPIC_API_KEY;

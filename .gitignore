@@ -30,3 +30,7 @@ site/.astro/
 # Local demo assets
 site/abject_demo.webm
 packaging/out/
+
+# Apple signing credentials
+*.p12
+*.p8

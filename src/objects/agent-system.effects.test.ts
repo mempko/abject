@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp,readFile,writeFile,mkdir,rm } from 'node:fs/promises';
+import { mkdtemp,realpath,readFile,writeFile,mkdir,rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { HostFileSystem } from './capabilities/host-filesystem.js';
@@ -22,7 +22,7 @@ class SnapshotStore extends Abject {
   }
 }
 test('conditional file writes reject a concurrent stale writer without losing content',async()=>{
-  const root=await mkdtemp(path.join(tmpdir(),'abject-effects-'));
+  const root=await realpath(await mkdtemp(path.join(tmpdir(),'abject-effects-')));
   const fs:any=new HostFileSystem({allowedPaths:[root],readOnly:false});
   const invoke=(method:string,payload:unknown)=>fs.handlers.get(method)({routing:{from:'client'},payload});
   try {
@@ -33,7 +33,7 @@ test('conditional file writes reject a concurrent stale writer without losing co
   }finally{await rm(root,{recursive:true,force:true});}
 });
 test('project snapshots include untracked and generated files and flag incomplete coverage',async()=>{
-  const root=await mkdtemp(path.join(tmpdir(),'abject-snapshot-'));
+  const root=await realpath(await mkdtemp(path.join(tmpdir(),'abject-snapshot-')));
   const fs:any=new HostFileSystem({allowedPaths:[root]});
   const snapshot=(maxFiles=100)=>fs.handlers.get('snapshotTree')({routing:{from:'client'},payload:{root,maxFiles}});
   try {

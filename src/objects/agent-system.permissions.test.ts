@@ -25,7 +25,7 @@ class Endpoint extends Abject {
 }
 
 async function fixture() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'abject-permissions-'));
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'abject-permissions-')));
   const projectRoot = path.join(root, 'project'), outside = path.join(root, 'outside');
   await fs.mkdir(projectRoot); await fs.mkdir(outside);
   const bus = new MessageBus(), registry = new Registry(), objects: Abject[] = [registry];

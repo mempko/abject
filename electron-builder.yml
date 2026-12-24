@@ -96,6 +96,11 @@ mac:
       arch: [arm64, x64]
   category: public.app-category.utilities
 
+dmg:
+  # Sign the DMG with the same Developer ID before blockmap generation
+  # (silently skipped when building without a signing identity).
+  sign: true
+
 nsis:
   # No spaces: latest.yml records this name, and GitHub turns spaces in an
   # uploaded file's name into dots, so the default "Abject Setup X.exe" could

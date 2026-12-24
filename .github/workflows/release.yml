@@ -42,10 +42,87 @@ jobs:
 
       # The app carries the `abject` command too (dist-cli, built by
       # incarnate), run by the app's own binary.
+      # electron-builder signs and notarizes the Mac app when it finds these in
+      # the environment (electron/README.md, "Signing the Mac app"). Create the
+      # temporary keychain directly and pass CSC_KEYCHAIN instead of CSC_LINK:
+      # electron-builder 26.8.1's createKeychain() passes CSC_KEY_PASSWORD
+      # instead of its random keychain password to set-key-partition-list.
+      - name: Load Apple signing credentials
+        if: matrix.platform == 'mac'
+        env:
+          CERT_P12: ${{ secrets.MAC_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          if [ -z "$CERT_P12$CERT_PASSWORD$API_KEY_P8$API_KEY_ID$API_ISSUER" ]; then
+            echo "::warning::No Apple signing secrets: the Mac app will not be signed"
+            exit 0
+          fi
+          for name in CERT_P12 CERT_PASSWORD API_KEY_P8 API_KEY_ID API_ISSUER; do
+            [ -n "${!name}" ] || { echo "::error::Apple signing secret for $name is missing"; exit 1; }
+          done
+          umask 077
+          printf '%s' "$CERT_P12" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/mac-cert.p12"
+          printf '%s\n' "$API_KEY_P8" | tr -d '\r' > "$RUNNER_TEMP/apple-api-key.p8"
+          API_KEY_ID="$(printf '%s' "$API_KEY_ID" | tr -d '[:space:]')"
+          API_ISSUER="$(printf '%s' "$API_ISSUER" | tr -d '[:space:]')"
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/abject-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          # Import Apple's Developer ID G2 intermediate so the signing chain
+          # resolves even if the exported .p12 did not include it.
+          curl -fsSL https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "$RUNNER_TEMP/DeveloperIDG2CA.cer"
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$KEYCHAIN_PATH" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/DeveloperIDG2CA.cer"
+
+          security import "$RUNNER_TEMP/mac-cert.p12" -k "$KEYCHAIN_PATH" -P "$CERT_PASSWORD" -f pkcs12 -T /usr/bin/codesign -T /usr/bin/productbuild
+          rm -f "$RUNNER_TEMP/mac-cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          existing_keychains=()
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%\"}"
+            line="${line#\"}"
+            [ -n "$line" ] && existing_keychains+=("$line")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$KEYCHAIN_PATH" "${existing_keychains[@]}"
+
+          identities="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")"
+          if ! grep -q 'Developer ID Application:' <<<"$identities"; then
+            echo "::error::No valid Developer ID Application identity found in MAC_CERT_P12_BASE64"
+            printf '%s\n' "$identities"
+            exit 1
+          fi
+
+          {
+            echo "CSC_KEYCHAIN=$KEYCHAIN_PATH"
+            echo "APPLE_API_KEY=$RUNNER_TEMP/apple-api-key.p8"
+            echo "APPLE_API_KEY_ID=$API_KEY_ID"
+            echo "APPLE_API_ISSUER=$API_ISSUER"
+          } >> "$GITHUB_ENV"
+
       - name: Build desktop app
         env:
           GH_TOKEN: ${{ github.token }}
         run: ${{ matrix.cmd }}
+
+      # electron-builder falls back to an ad hoc signature when the certificate
+      # does not work, so check what it made.
+      - name: Check the Mac app is signed and notarized
+        if: matrix.platform == 'mac' && env.CSC_KEYCHAIN != ''
+        run: |
+          scripts/check-mac-signing.sh release/mac*/Abject.app
+          for dmg in release/*.dmg; do
+            echo "== $dmg"
+            codesign --verify --verbose=2 "$dmg"
+          done
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -60,6 +137,12 @@ jobs:
             release/*.blockmap
             release/latest*.yml
           if-no-files-found: error
+
+      - name: Clean up Apple signing credentials
+        if: always() && matrix.platform == 'mac' && env.CSC_KEYCHAIN != ''
+        run: |
+          security delete-keychain "$CSC_KEYCHAIN" || true
+          rm -f "$RUNNER_TEMP/mac-cert.p12" "$RUNNER_TEMP/apple-api-key.p8"
 
   # The headless edition: the `abject` command with its own backend and no
   # display, one archive per platform (scripts/package-headless.mjs). Its

@@ -241,6 +241,12 @@ Plain functions, used by launchers before any object exists.
   `~/Library/Application Support/abject` on macOS, `%APPDATA%\abject` on
   Windows), and `resolveDataDir()`. The desktop app and the `abject` command
   use it; a source run keeps `.abjects`.
+- **login-path.ts**: `adoptLoginPath()`, run by `bootServer` before any worker
+  starts. A backend no terminal started (the app opened from Finder or the
+  Dock, a LaunchAgent, a systemd unit) has the OS's bare PATH, so `claude`,
+  `codex` and other programs the person installed would not be found. It asks
+  the login shell for its PATH (5 s at most), and adds the usual install
+  directories. With `TERM` set, or on Windows, it does nothing.
 - **version.ts**: `abjectVersion()`: `__ABJECT_VERSION__`, baked in by
   `build-server.mjs`, or `package.json` in a source run.
 
