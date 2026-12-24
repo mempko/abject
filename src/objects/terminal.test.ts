@@ -150,34 +150,109 @@ test('a terminal session answers only its owner, and close is safe to repeat', a
   }
 });
 
-test('a terminal session survives emulator traps on screen, scroll and resize, and ignores non-finite resize values', async () => {
+test('a terminal session recovers from emulator traps on resize and latches screenError only if recovery fails', async () => {
   const bus = new MessageBus();
   const owner = new Client('TerminalOwner'); await owner.init(bus);
-  const session = await openSession(bus, owner.id, process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+  const script = [
+    "for (let i = 0; i < 250; i++) process.stdout.write('\\x1b[38;2;' + i + ';100;200mline-' + i + ' ' + 'x'.repeat(60) + '\\x1b[0m\\r\\n');",
+    "process.stdout.write('READY\\r\\n');",
+    "process.stdout.on('resize', () => { const k = process.stdout.columns + 'x' + process.stdout.rows; if (k === '205x54' || k === '120x40') process.stdout.write('\\x1b[2J\\x1b[HREDRAWN ' + k + '\\r\\n'); });",
+    'setInterval(() => {}, 1000);',
+  ].join(' ');
+  const session = await openSession(bus, owner.id, process.execPath, ['-e', script]);
   try {
     // Non-finite resize values keep the session's current valid grid instead of breaking invariants.
     const kept = await owner.callTo<{ cols: number; rows: number }>(session.id, 'resize', { cols: Number.NaN, rows: Number.POSITIVE_INFINITY });
     assert.deepEqual({ cols: kept.cols, rows: kept.rows }, { cols: 80, rows: 24 });
 
-    // Simulate a libghostty-vt WASM trap (`RuntimeError: unreachable`) inside snapshot()/resize()/scrollBy().
-    const term = (session as unknown as { term?: { snapshot: () => never; scrollBy: () => never; resize: () => never } }).term;
-    assert.ok(term, 'session holds an emulator instance');
+    // Wait for 250 RGB-styled scrollback lines + READY at 80x24; the subsequent shrink-then-expand
+    // resize triggers a real @slopus/ghostty-wasm WASM trap during reflow/snapshot.
+    const deadline1 = Date.now() + 5000;
+    let beforeRevision = -1;
+    while (Date.now() < deadline1) {
+      const s = await owner.callTo<{ ready: boolean; revision?: number; screen?: Array<{ cells: Array<{ text: string }> }> }>(session.id, 'screen');
+      const text = (s.screen ?? []).map(r => r.cells.map(c => c.text).join('')).join('\n');
+      if (s.ready && text.includes('READY')) { beforeRevision = s.revision ?? 0; break; }
+      await new Promise(r => setTimeout(r, 25));
+    }
+    assert.ok(beforeRevision >= 0, 'initial screen rendered READY');
+    const initialTerm = (session as unknown as { term?: unknown }).term;
+    assert.ok(initialTerm, 'session holds initial emulator instance');
+
+    // Shrink-then-expand reflow over styled scrollback triggers a real WASM trap in
+    // @slopus/ghostty-wasm; TerminalSession must recreate the emulator and let the
+    // program redraw cleanly at the target size.
+    await owner.callTo(session.id, 'resize', { cols: 40, rows: 12 });
+    const wideResize = await owner.callTo<{ success: boolean; cols: number; rows: number }>(session.id, 'resize', { cols: 205, rows: 54 });
+    assert.deepEqual({ success: wideResize.success, cols: wideResize.cols, rows: wideResize.rows }, { success: true, cols: 205, rows: 54 });
+
+    let recoveredText = '';
+    let recoveredScreen: { ready: boolean; revision?: number; cols: number; rows: number; screenError?: string } | undefined;
+    const deadline2 = Date.now() + 5000;
+    while (Date.now() < deadline2) {
+      const s = await owner.callTo<{ ready: boolean; revision?: number; cols: number; rows: number; screenError?: string; screen?: Array<{ cells: Array<{ text: string }> }> }>(session.id, 'screen');
+      recoveredScreen = s;
+      recoveredText = (s.screen ?? []).map(r => r.cells.map(c => c.text).join('')).join('\n');
+      if (s.ready && !s.screenError && recoveredText.includes('REDRAWN 205x54')) break;
+      await new Promise(r => setTimeout(r, 25));
+    }
+    assert.equal(recoveredScreen?.ready, true, 'emulator recovered after resize trap');
+    assert.equal(recoveredScreen?.screenError, undefined, 'no screenError shown after resize recovery');
+    assert.equal(recoveredScreen?.cols, 205);
+    assert.equal(recoveredScreen?.rows, 54);
+    assert.ok((recoveredScreen?.revision ?? 0) > beforeRevision, 'revision advances monotonically across emulator recovery');
+    assert.ok(recoveredText.includes('REDRAWN 205x54'), 'program SIGWINCH redraw landed in recovered emulator');
+
+    const internal = session as unknown as {
+      term?: { snapshot: () => never; scrollBy: () => never; resize: () => never };
+      createScreen: () => Promise<never>;
+    };
+    assert.ok(internal.term, 'session holds a recovered emulator instance');
+    assert.notEqual(internal.term, initialTerm, 'resize trap replaced the poisoned emulator instance');
+
+    // Direct WebAssembly.RuntimeError('unreachable') thrown by term.resize() also recovers cleanly.
+    const termBeforeUnreachable = internal.term;
+    const revBeforeUnreachable = recoveredScreen?.revision ?? 0;
+    internal.term.resize = () => { throw new WebAssembly.RuntimeError('unreachable'); };
+    const unreachableResize = await owner.callTo<{ success: boolean; cols: number; rows: number }>(session.id, 'resize', { cols: 120, rows: 40 });
+    assert.deepEqual({ success: unreachableResize.success, cols: unreachableResize.cols, rows: unreachableResize.rows }, { success: true, cols: 120, rows: 40 });
+
+    let unreachableText = '';
+    let unreachableScreen: { ready: boolean; revision?: number; cols: number; rows: number; screenError?: string } | undefined;
+    const deadline3 = Date.now() + 5000;
+    while (Date.now() < deadline3) {
+      const s = await owner.callTo<{ ready: boolean; revision?: number; cols: number; rows: number; screenError?: string; screen?: Array<{ cells: Array<{ text: string }> }> }>(session.id, 'screen');
+      unreachableScreen = s;
+      unreachableText = (s.screen ?? []).map(r => r.cells.map(c => c.text).join('')).join('\n');
+      if (s.ready && !s.screenError && unreachableText.includes('REDRAWN 120x40')) break;
+      await new Promise(r => setTimeout(r, 25));
+    }
+    assert.equal(unreachableScreen?.ready, true, 'emulator recovered after unreachable resize trap');
+    assert.equal(unreachableScreen?.screenError, undefined, 'no screenError after unreachable resize recovery');
+    assert.equal(unreachableScreen?.cols, 120);
+    assert.equal(unreachableScreen?.rows, 40);
+    assert.ok((unreachableScreen?.revision ?? 0) > revBeforeUnreachable, 'revision advances monotonically after unreachable resize recovery');
+    assert.ok(unreachableText.includes('REDRAWN 120x40'), 'program redrew at 120x40 after unreachable resize recovery');
+    assert.ok(internal.term, 'session holds fresh emulator after unreachable resize recovery');
+    assert.notEqual(internal.term, termBeforeUnreachable, 'unreachable resize trap replaced the poisoned emulator instance');
+
+    // If recovery itself fails, screenError latches permanently and the dead emulator is never polled again.
     let snapshotCalls = 0;
     const trap = (): never => { throw new WebAssembly.RuntimeError('unreachable'); };
-    term.snapshot = () => { snapshotCalls += 1; return trap(); };
-    term.scrollBy = trap;
-    term.resize = trap;
+    internal.term.snapshot = () => { snapshotCalls += 1; return trap(); };
+    internal.term.scrollBy = trap;
+    internal.term.resize = trap;
+    internal.createScreen = async () => trap();
 
     const firstScreen = await owner.callTo<{ ready: boolean; revision?: number; screenError?: string }>(session.id, 'screen');
     assert.equal(firstScreen.ready, false);
     assert.equal(firstScreen.revision, -1);
     assert.match(firstScreen.screenError ?? '', /unreachable/);
 
-    // Subsequent screen/scroll/resize calls stay guarded and never hit the dead emulator again.
     const secondScreen = await owner.callTo<{ ready: boolean; revision?: number; screenError?: string }>(session.id, 'screen');
     assert.equal(secondScreen.ready, false);
     assert.equal(secondScreen.revision, -1);
-    assert.equal(snapshotCalls, 1, 'dead emulator is not polled again after failing');
+    assert.equal(snapshotCalls, 1, 'dead emulator is not polled again after unrecoverable failure');
 
     const scrolled = await owner.callTo<{ success: boolean; screenError?: string }>(session.id, 'scroll', { delta: -5 });
     assert.equal(scrolled.success, false);

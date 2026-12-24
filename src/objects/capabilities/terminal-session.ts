@@ -498,6 +498,17 @@ export class TerminalSession extends Abject {
   private sessionStartedAt = Date.now();
   private lastDataAt = 0;
 
+  private static readonly MAX_CONSECUTIVE_RECOVERIES = 3;
+  private ghosttyModule?: typeof import('@slopus/ghostty-wasm/node');
+  private recoveryPromise?: Promise<boolean>;
+  private pendingRecoveryChunks: string[] = [];
+  private pendingRecoveryChars = 0;
+  private consecutiveRecoveries = 0;
+  private termCols = 0;
+  private termRows = 0;
+  private revisionOffset = 0;
+  private lastRevision = 0;
+
   private outputTimer?: ReturnType<typeof setTimeout>;
   private killTimer?: ReturnType<typeof setTimeout>;
   private resolveCompletion!: () => void;
@@ -543,17 +554,17 @@ export class TerminalSession extends Abject {
 
   private setupHandlers(): void {
     this.on('status', (msg: AbjectMessage) => { this.authorize(msg); return this.sessionStatus(); });
-    this.on('screen', (msg: AbjectMessage) => {
+    this.on('screen', async (msg: AbjectMessage) => {
       this.authorize(msg);
       const { sinceSeq } = msg.payload as { sinceSeq?: number };
-      const screen = this.screenPayload();
+      const screen = await this.screenPayload();
       if (typeof sinceSeq === 'number' && sinceSeq >= this.seq) return { ...screen, unchanged: true };
       return screen;
     });
-    this.on('text', (msg: AbjectMessage) => { this.authorize(msg); return { lines: this.plainLines() }; });
-    this.on('read', (msg: AbjectMessage) => {
+    this.on('text', async (msg: AbjectMessage) => { this.authorize(msg); return { lines: await this.plainLines() }; });
+    this.on('read', async (msg: AbjectMessage) => {
       this.authorize(msg);
-      const { lines, wrapped } = this.screenText();
+      const { lines, wrapped } = await this.screenText();
       return {
         lines, wrapped,
         idleMs: this.lastDataAt > 0 ? Date.now() - this.lastDataAt : 0,
@@ -588,26 +599,36 @@ export class TerminalSession extends Abject {
       const payload = (msg.payload ?? {}) as PasteImagePayload;
       return this.pasteImage(payload);
     });
-    this.on('resize', (msg: AbjectMessage) => {
+    this.on('resize', async (msg: AbjectMessage) => {
       this.authorize(msg);
       const { cols, rows } = msg.payload as { cols?: number; rows?: number };
-      this.applyResize(cols, rows);
+      await this.applyResize(cols, rows);
       return { success: true, cols: this.cols, rows: this.rows };
     });
-    this.on('scroll', (msg: AbjectMessage) => {
+    this.on('scroll', async (msg: AbjectMessage) => {
       this.authorize(msg);
       const { delta } = msg.payload as { delta?: number };
       const rows = Math.trunc(delta ?? 0);
+      if (this.recoveryPromise) await this.recoveryPromise;
       if (!this.term || this.screenError) {
         return { success: false, scrolled: 0, cursor: null, ...(this.screenError ? { screenError: this.screenError } : {}) };
       }
       try {
         if (rows !== 0) { this.term.scrollBy(rows); this.textCache = undefined; }
         const cursor = this.term.snapshot().cursor ?? null;
+        this.consecutiveRecoveries = 0;
         return { success: true, scrolled: rows, cursor };
       } catch (err) {
-        this.screenError = message(err);
-        return { success: false, scrolled: 0, cursor: null, screenError: this.screenError };
+        const recovered = await this.recoverScreen(err, { countTowardsLimit: true, nudgePty: true });
+        if (recovered && this.term && !this.screenError) {
+          try {
+            const cursor = this.term.snapshot().cursor ?? null;
+            return { success: true, scrolled: 0, cursor };
+          } catch (retryErr) {
+            this.latchScreenError(message(retryErr));
+          }
+        }
+        return { success: false, scrolled: 0, cursor: null, screenError: this.screenError ?? message(err) };
       }
     });
     this.on('readOutput', (msg: AbjectMessage) => {
@@ -638,21 +659,9 @@ export class TerminalSession extends Abject {
     this.pty = ((ptyImport as unknown as { default?: unknown }).default ?? ptyImport) as PtyModule;
     if (!this.pty?.spawn) throw new Error('@lydell/node-pty does not expose spawn()');
 
-    const ghostty = await import('@slopus/ghostty-wasm/node');
-    this.term = await ghostty.createGhosttyTerminal({
-      cols: this.cols,
-      rows: this.rows,
-      maxScrollback: this.spec.maxScrollback ?? DEFAULT_SCROLLBACK,
-    });
-    const term = this.term;
-    // The emulator answers terminal queries (device attributes, cursor reports).
-    // Those go back to the program - except anything about the clipboard, which
-    // this session must never answer for the person on its own.
-    term.onPtyWrite(bytes => {
-      const reply = Buffer.from(bytes).toString('utf8');
-      if (reply.length === 0 || reply.includes('\x1b]52')) return;
-      try { this.proc?.write(reply); } catch { /* the shell is gone */ }
-    });
+    this.term = await this.createScreen(this.cols, this.rows);
+    this.termCols = this.cols;
+    this.termRows = this.rows;
 
     const inherited: NodeJS.ProcessEnv = { ...process.env };
     const drop = this.spec.dropEnvPrefixes ?? [];
@@ -680,10 +689,16 @@ export class TerminalSession extends Abject {
       });
       this.bracketedPasteMode = modeUpdate.enabled;
       this.modeScanTail = modeUpdate.tail;
-      // A failed write leaves the emulator unusable: later output is kept
-      // (readOutput) but no longer drawn, and readers are told (screenError).
-      if (!this.screenError) {
-        try { term.write(data); } catch (err) { this.screenError = message(err); }
+      // Buffer output while a trapped emulator is being replaced, and trigger
+      // recovery if ghostty-wasm traps during a write.
+      if (this.recoveryPromise) {
+        this.bufferDuringRecovery(data);
+      } else if (!this.screenError && this.term) {
+        try {
+          this.term.write(data);
+        } catch (err) {
+          void this.recoverScreen(err, { countTowardsLimit: true, nudgePty: true });
+        }
       }
       this.scheduleOutputEvent();
     });
@@ -716,7 +731,142 @@ export class TerminalSession extends Abject {
     }
   }
 
-  private applyResize(cols?: number, rows?: number): void {
+  private async createScreen(cols: number, rows: number): Promise<Awaited<ReturnType<typeof import('@slopus/ghostty-wasm/node')['createGhosttyTerminal']>>> {
+    if (!this.ghosttyModule) {
+      this.ghosttyModule = await import('@slopus/ghostty-wasm/node');
+    }
+    const term = await this.ghosttyModule.createGhosttyTerminal({
+      cols,
+      rows,
+      maxScrollback: this.spec.maxScrollback ?? DEFAULT_SCROLLBACK,
+    });
+    // The emulator answers terminal queries (device attributes, cursor reports).
+    // Those go back to the program - except anything about the clipboard, which
+    // this session must never answer for the person on its own.
+    term.onPtyWrite(bytes => {
+      if (this.term !== term) return;
+      const reply = Buffer.from(bytes).toString('utf8');
+      if (reply.length === 0 || reply.includes('\x1b]52')) return;
+      try { this.proc?.write(reply); } catch { /* the shell is gone */ }
+    });
+    return term;
+  }
+
+  private bufferDuringRecovery(data: string): void {
+    if (data.length === 0) return;
+    if (data.length >= MAX_RETAINED_CHARS) {
+      const tail = data.slice(data.length - MAX_RETAINED_CHARS);
+      this.pendingRecoveryChunks = [tail];
+      this.pendingRecoveryChars = tail.length;
+      return;
+    }
+    this.pendingRecoveryChunks.push(data);
+    this.pendingRecoveryChars += data.length;
+    while (this.pendingRecoveryChars > MAX_RETAINED_CHARS && this.pendingRecoveryChunks.length > 1) {
+      const dropped = this.pendingRecoveryChunks.shift()!;
+      this.pendingRecoveryChars -= dropped.length;
+    }
+  }
+
+  private latchScreenError(errMsg: string): void {
+    this.screenError = errMsg;
+    this.disposeScreen();
+    this.textCache = undefined;
+    this.pendingRecoveryChunks = [];
+    this.pendingRecoveryChars = 0;
+    if (!this.stopping && !this.closed) this.scheduleOutputEvent();
+  }
+
+  private nudgePtyRedraw(): void {
+    if (!this.proc || this.closed || this.stopping) return;
+    // Bouncing the PTY winsize triggers TIOCSWINSZ -> SIGWINCH on the PTY's
+    // actual foreground process group (e.g. codex inside a shell), while
+    // restoring the real dimensions immediately so TIOCGWINSZ reads (cols, rows).
+    const bounceCols = this.cols > 2 ? this.cols - 1 : this.cols + 1;
+    try {
+      this.proc.resize(bounceCols, this.rows);
+      this.proc.resize(this.cols, this.rows);
+      return;
+    } catch { /* fall through */ }
+    if (this.proc.pid) {
+      try { process.kill(-this.proc.pid, 'SIGWINCH'); return; } catch { /* fall through */ }
+      try { process.kill(this.proc.pid, 'SIGWINCH'); } catch { /* exiting */ }
+    }
+  }
+
+  private async recoverScreen(
+    err: unknown,
+    options: { countTowardsLimit?: boolean; nudgePty?: boolean } = {},
+  ): Promise<boolean> {
+    const errMsg = message(err);
+    if (this.recoveryPromise) return this.recoveryPromise;
+    if (this.stopping || this.closed) {
+      this.latchScreenError(errMsg);
+      return false;
+    }
+    const countTowardsLimit = options.countTowardsLimit ?? true;
+    if (countTowardsLimit && this.consecutiveRecoveries >= TerminalSession.MAX_CONSECUTIVE_RECOVERIES) {
+      this.latchScreenError(errMsg);
+      return false;
+    }
+    if (countTowardsLimit) this.consecutiveRecoveries += 1;
+
+    // Release the trapped WASM instance immediately so no caller touches it again.
+    this.disposeScreen();
+    this.textCache = undefined;
+    this.revisionOffset = this.lastRevision + 1;
+
+    const task = (async (): Promise<boolean> => {
+      try {
+        while (!this.stopping && !this.closed) {
+          const targetCols = this.cols;
+          const targetRows = this.rows;
+          const nextTerm = await this.createScreen(targetCols, targetRows);
+          if (this.cols !== targetCols || this.rows !== targetRows) {
+            try { nextTerm.dispose(); } catch { /* ignore */ }
+            continue;
+          }
+          if (this.stopping || this.closed) {
+            try { nextTerm.dispose(); } catch { /* ignore */ }
+            return false;
+          }
+          this.term = nextTerm;
+          this.termCols = targetCols;
+          this.termRows = targetRows;
+          this.screenError = undefined;
+          this.textCache = undefined;
+
+          const buffered = this.pendingRecoveryChunks;
+          this.pendingRecoveryChunks = [];
+          this.pendingRecoveryChars = 0;
+          for (const chunk of buffered) {
+            try {
+              this.term.write(chunk);
+            } catch (writeErr) {
+              this.latchScreenError(message(writeErr));
+              return false;
+            }
+          }
+
+          if (options.nudgePty) this.nudgePtyRedraw();
+          this.scheduleOutputEvent();
+          this.checkInvariants();
+          return true;
+        }
+        return false;
+      } catch (recoveryErr) {
+        this.latchScreenError(message(recoveryErr) || errMsg);
+        return false;
+      } finally {
+        this.recoveryPromise = undefined;
+      }
+    })();
+
+    this.recoveryPromise = task;
+    return task;
+  }
+
+  private async applyResize(cols?: number, rows?: number): Promise<void> {
     const rawCols = typeof cols === 'number' && Number.isFinite(cols) ? Math.trunc(cols) : this.cols;
     const rawRows = typeof rows === 'number' && Number.isFinite(rows) ? Math.trunc(rows) : this.rows;
     const nextCols = Math.max(2, Math.min(MAX_COLS, rawCols));
@@ -725,12 +875,29 @@ export class TerminalSession extends Abject {
     this.cols = nextCols;
     this.rows = nextRows;
     this.textCache = undefined;
-    try { this.proc?.resize(nextCols, nextRows); } catch { /* exiting */ }
-    if (this.term && !this.screenError) {
-      try { this.term.resize(nextCols, nextRows); } catch (err) { this.screenError = message(err); }
+    if (this.recoveryPromise) await this.recoveryPromise;
+    if (this.term && !this.screenError && (this.termCols !== this.cols || this.termRows !== this.rows)) {
+      const targetCols = this.cols;
+      const targetRows = this.rows;
+      try {
+        this.term.resize(targetCols, targetRows);
+        // Probe snapshot() immediately: @slopus/ghostty-wasm can leave WASM
+        // memory corrupted after resize() and trap only on the next snapshot().
+        this.term.snapshot();
+        this.termCols = targetCols;
+        this.termRows = targetRows;
+        this.consecutiveRecoveries = 0;
+      } catch (err) {
+        // @slopus/ghostty-wasm can trap with WebAssembly.RuntimeError (unreachable
+        // or memory access out of bounds) during resize reflow or snapshot.
+        // Recreate a fresh emulator instance at the new size before resizing the
+        // PTY so the program's SIGWINCH redraw lands cleanly.
+        await this.recoverScreen(err, { countTowardsLimit: false, nudgePty: false });
+      }
     }
+    try { this.proc?.resize(this.cols, this.rows); } catch { /* exiting */ }
     this.checkInvariants();
-    this.changed('resize', { sessionId: this.id, cols: nextCols, rows: nextRows });
+    this.changed('resize', { sessionId: this.id, cols: this.cols, rows: this.rows });
   }
 
   private async pasteImage(payload: PasteImagePayload): Promise<PasteImageResult> {
@@ -783,7 +950,8 @@ export class TerminalSession extends Abject {
   }
 
   /** The visible screen, in the form the view paints: styled cells, a cursor, a palette. */
-  private screenPayload(): Record<string, unknown> {
+  private async screenPayload(): Promise<Record<string, unknown>> {
+    if (this.recoveryPromise) await this.recoveryPromise;
     this.seq += 1;
     if (!this.term || this.screenError) {
       return {
@@ -800,26 +968,38 @@ export class TerminalSession extends Abject {
     let snapshot;
     try {
       snapshot = this.term.snapshot();
+      this.consecutiveRecoveries = 0;
     } catch (err) {
-      this.screenError = message(err);
-      return {
-        sessionId: this.id,
-        seq: this.seq,
-        revision: -1,
-        cols: this.cols,
-        rows: this.rows,
-        ready: false,
-        screenError: this.screenError,
-        exitCode: this.exitCode,
-      };
+      const recovered = await this.recoverScreen(err, { countTowardsLimit: true, nudgePty: true });
+      if (recovered && this.term && !this.screenError) {
+        try {
+          snapshot = this.term.snapshot();
+        } catch (retryErr) {
+          this.latchScreenError(message(retryErr));
+        }
+      }
+      if (!snapshot) {
+        return {
+          sessionId: this.id,
+          seq: this.seq,
+          revision: -1,
+          cols: this.cols,
+          rows: this.rows,
+          ready: false,
+          screenError: this.screenError ?? message(err),
+          exitCode: this.exitCode,
+        };
+      }
     }
+    const revision = this.revisionOffset + snapshot.outputRevision;
+    if (revision > this.lastRevision) this.lastRevision = revision;
     this.title = snapshot.title;
     const palette = snapshot.palette;
     const rows: RowPayload[] = snapshot.rows.map(row => this.rowPayload(row, palette));
     return {
       sessionId: this.id,
       seq: this.seq,
-      revision: snapshot.outputRevision,
+      revision,
       ready: true,
       cols: snapshot.cols,
       rows: rows.length,
@@ -897,17 +1077,26 @@ export class TerminalSession extends Abject {
    * only when something changed: a program polling a large screen for a
    * reply asks many times between outputs.
    */
-  private screenText(): { lines: string[]; wrapped: boolean[] } {
+  private async screenText(): Promise<{ lines: string[]; wrapped: boolean[] }> {
+    if (this.recoveryPromise) await this.recoveryPromise;
     if (!this.term) return { lines: [], wrapped: [] };
     if (this.textCache?.outputChars === this.outputChars) return this.textCache;
-    // An emulator that failed on a write stays failed; do not ask it again.
+    // An emulator that failed unrecoverably stays failed; do not ask it again.
     if (this.screenError) return this.textCache ?? { lines: [], wrapped: [] };
     let snapshot;
     try {
       snapshot = this.term.snapshot();
+      this.consecutiveRecoveries = 0;
     } catch (err) {
-      this.screenError = message(err);
-      return this.textCache ?? { lines: [], wrapped: [] };
+      const recovered = await this.recoverScreen(err, { countTowardsLimit: true, nudgePty: true });
+      if (recovered && this.term && !this.screenError) {
+        try {
+          snapshot = this.term.snapshot();
+        } catch (retryErr) {
+          this.latchScreenError(message(retryErr));
+        }
+      }
+      if (!snapshot) return this.textCache ?? { lines: [], wrapped: [] };
     }
     const lines: string[] = [];
     const wrapped: boolean[] = [];
@@ -929,8 +1118,8 @@ export class TerminalSession extends Abject {
   }
 
   /** The visible screen as plain lines, for a caller that wants text rather than cells. */
-  private plainLines(): string[] {
-    const lines = this.screenText().lines.map(line => line.replace(/\s+$/, ''));
+  private async plainLines(): Promise<string[]> {
+    const lines = (await this.screenText()).lines.map(line => line.replace(/\s+$/, ''));
     while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
     return lines;
   }
@@ -954,6 +1143,8 @@ export class TerminalSession extends Abject {
   private disposeScreen(): void {
     try { this.term?.dispose(); } catch { /* nothing to release */ }
     this.term = undefined;
+    this.termCols = 0;
+    this.termRows = 0;
   }
 
   protected override async onStop(): Promise<void> {
@@ -976,6 +1167,8 @@ export class TerminalSession extends Abject {
     invariant(this.modeScanTail.length <= MAX_MODE_SCAN_TAIL, 'DEC private mode scan buffer stays bounded');
     invariant(typeof this.bracketedPasteMode === 'boolean', 'bracketedPasteMode must be boolean');
     invariant(this.pastedImageCount >= 0, 'pastedImageCount must be non-negative');
+    invariant(this.pendingRecoveryChars <= MAX_RETAINED_CHARS, 'pending recovery buffer stays bounded');
+    invariant(this.consecutiveRecoveries >= 0, 'consecutiveRecoveries must be non-negative');
     if (this.lastPastedImagePath !== undefined) {
       invariant(isSafePastedImagePath(this.lastPastedImagePath), 'lastPastedImagePath must be a safe private temp file path');
     }
