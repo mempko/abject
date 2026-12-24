@@ -1,5 +1,18 @@
 [
   {
+    "version": "0.16.25",
+    "date": "2026-12-24",
+    "title": "Signed for the Mac, at home in your shell",
+    "summary": "The Mac app is now signed and notarized by Apple, so it opens without security warnings. When you launch it from Finder or the Dock, it now uses the same PATH as your terminal, so it can find the command-line tools you already have installed.",
+    "highlights": [
+      "Mac releases are now signed and notarized, so macOS opens the app normally instead of blocking it or asking you to override Gatekeeper",
+      "The Mac app now reads your login shell's PATH when it starts, so command-line agents and tools installed in places like ~/.local/bin or Homebrew (claude, codex, agy and others) work when you open the app from Finder or the Dock"
+    ],
+    "fixes": [
+      "Fixed the Mac app failing to find installed command-line tools when opened from Finder, which happened because Finder-launched apps got only the system's bare PATH"
+    ]
+  },
+  {
     "version": "0.16.24",
     "date": "2026-12-21",
     "title": "Steadier Terminals, Clearer Crash Reports",
