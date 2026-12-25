@@ -74,6 +74,7 @@ const textDecoder = new TextDecoder();
 
 export class WireEncoder {
   private buf = new Uint8Array(4096);
+  private view = new DataView(this.buf.buffer);
   private len = 0;
   /** string → intern id, shared knowledge with the remote decoder. */
   private table = new Map<string, number>();
@@ -125,7 +126,7 @@ export class WireEncoder {
         } else {
           this.writeTag(TAG_F64);
           this.ensure(8);
-          new DataView(this.buf.buffer, this.buf.byteOffset + this.len, 8).setFloat64(0, value, true);
+          this.view.setFloat64(this.len, value, true);
           this.len += 8;
         }
         return;
@@ -161,28 +162,36 @@ export class WireEncoder {
     }
 
     const obj = value as Record<string, unknown>;
-    const keys: string[] = [];
-    for (const key of Object.keys(obj)) {
+    // Compact the keys in place so every draw command needs only one array.
+    const keys = Object.keys(obj);
+    let count = 0;
+    for (const key of keys) {
       const v = obj[key];
       if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
-      keys.push(key);
+      keys[count++] = key;
     }
     this.writeTag(TAG_OBJECT);
-    this.writeVarint(keys.length);
-    for (const key of keys) {
+    this.writeVarint(count);
+    for (let i = 0; i < count; i++) {
+      const key = keys[i];
       this.writeString(key, true);
       this.writeValue(obj[key], false);
     }
   }
 
   private writeString(s: string, isKey: boolean): void {
+    if (s.length > MAX_INTERN_LEN) {
+      this.writeTag(TAG_STR);
+      this.writeUtf8(s);
+      return;
+    }
     const ref = this.table.get(s);
     if (ref !== undefined) {
       this.writeTag(TAG_STR_REF);
       this.writeVarint(ref);
       return;
     }
-    const internable = s.length <= MAX_INTERN_LEN && this.table.size < MAX_INTERN_TABLE;
+    const internable = this.table.size < MAX_INTERN_TABLE;
     if (internable && (isKey || this.seenOnce.has(s))) {
       this.table.set(s, this.table.size);
       this.seenOnce.delete(s);
@@ -201,6 +210,24 @@ export class WireEncoder {
   }
 
   private writeUtf8(s: string): void {
+    // Short text (ids, labels, keys) fits in at most three bytes per UTF-16
+    // code unit. Encode directly into the frame with room for its length.
+    // For large text avoid growing the reusable buffer to 3x the input.
+    if (s.length < 128) {
+      this.ensure(2 + s.length * 3);
+      const start = this.len + 1;
+      const { written } = textEncoder.encodeInto(s, this.buf.subarray(start));
+      if (written < 128) {
+        this.buf[this.len++] = written;
+      } else {
+        // Multibyte text crossed the one-byte varint boundary.
+        this.buf.copyWithin(start + 1, start, start + written);
+        this.buf[this.len++] = written | 0x80;
+        this.buf[this.len++] = written >>> 7;
+      }
+      this.len += written;
+      return;
+    }
     const bytes = textEncoder.encode(s);
     this.writeVarint(bytes.byteLength);
     this.ensure(bytes.byteLength);
@@ -230,6 +257,7 @@ export class WireEncoder {
     const next = new Uint8Array(cap);
     next.set(this.buf.subarray(0, this.len));
     this.buf = next;
+    this.view = new DataView(next.buffer);
   }
 }
 
@@ -290,7 +318,9 @@ class WireReader {
       case TAG_STR_REF: {
         const id = this.readVarint();
         const s = this.table[id];
-        requireDefined(s, `wire string ref ${id} out of range (table size ${this.table.length})`);
+        if (s === undefined) {
+          requireDefined(s, `wire string ref ${id} out of range (table size ${this.table.length})`);
+        }
         return s;
       }
       case TAG_STR: return this.readUtf8();

@@ -159,7 +159,9 @@ per-connection string-intern table (strings up to 128 characters, table
 capped at 8192 entries). The first byte is the envelope: `0x01` plain, `0x02`
 deflated (when `allowDeflate`, tried from 256 bytes and kept only when
 smaller). `isWireFrame()` tells a binary frame from a pre-auth JSON string,
-which starts with `{` or `[`.
+which starts with `{` or `[`. The encoder reuses a DataView for floating
+point values and writes short UTF-8 strings into its scratch buffer. Each
+returned frame owns its bytes and is safe to queue while encoding the next.
 
 ### signaling.ts
 
