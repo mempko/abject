@@ -53,6 +53,9 @@ pipeline.
   worker and constructors, the compositor, WidgetManager, WindowManager,
   windows, widgets, `*-browser.ts`, `*-viewer.ts`, and similar) reached the
   bundle, and prints the import chain that brought each one in.
+- **check-mac-signing.sh** (`<app>...`): fails unless each Mac app bundle has a
+  Developer ID signature, Apple's notarization ticket, and Gatekeeper's
+  approval. Run by the release workflow when it has signing credentials.
 - **fill-manifests.mjs** (`node scripts/fill-manifests.mjs <version> <dir>`):
   fills every `*.tmpl` under `packaging/` from a release's five `.sha256`
   files (linux x64 and arm64, mac arm64 and x64, win x64), writing

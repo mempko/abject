@@ -16,8 +16,8 @@
  * - Linux .deb: dpkg installs it when the user restarts to update; it asks for
  *   an administrator password, and a cancelled prompt leaves the app running.
  * - macOS, or a Linux install it cannot replace: the update is offered as a
- *   download. Squirrel.Mac only updates a signed app, and builds are not
- *   signed yet.
+ *   download. Squirrel.Mac only updates an app signed by the same developer,
+ *   and copies installed before builds were signed are not.
  *
  * Nothing waits for the end of shutdown, because it does not always come:
  * native code can abort on the way out, and the exit watchdog SIGKILLs a
@@ -505,7 +505,7 @@ export class AppUpdater extends Abject {
 function detectInstallKind(): { kind: InstallKind; reason?: string } {
   if (process.platform === 'win32') return { kind: 'nsis' };
   if (process.platform === 'darwin') {
-    return { kind: 'manual', reason: 'Mac builds are not signed yet, so they cannot replace themselves' };
+    return { kind: 'manual', reason: 'on a Mac, Abject does not replace itself yet' };
   }
   const appImage = process.env.APPIMAGE;
   if (appImage) {

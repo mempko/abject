@@ -129,6 +129,45 @@ desktop edition of the Node backend (compiled to `dist-server/` by
 - The app icon is `build/icon.png`, electron-builder's default build-resources
   location.
 
+## Signing the Mac app
+
+macOS opens a downloaded app without a warning only when it is signed with a
+Developer ID and notarized by Apple. electron-builder does both during
+`pnpm incarnate:mac` when it finds credentials, with the hardened runtime and
+its default entitlements; without any it builds an unsigned (ad hoc) app.
+
+It needs an Apple Developer Program membership and two things made from it:
+
+1. A **Developer ID Application** certificate (not "Apple Development" or
+   "Apple Distribution"; only the Account Holder can make one), in the login
+   keychain with its private key. In Xcode: **Settings → Accounts → Manage
+   Certificates → `+` → Developer ID Application** (then right-click → **Export
+   Certificate** to get the `.p12`). `security find-identity -v -p codesigning`
+   lists it.
+2. An **App Store Connect API key** (Users and Access, Integrations, Team
+   Keys; role Developer): a `.p8` file that downloads once, its key ID and the
+   issuer ID.
+
+**On a Mac**, save the API key in the keychain once, then build:
+
+```bash
+xcrun notarytool store-credentials abject --key AuthKey_XXXX.p8 --key-id XXXX --issuer <issuer-id>
+APPLE_KEYCHAIN_PROFILE=abject pnpm incarnate:mac
+scripts/check-mac-signing.sh release/mac*/Abject.app
+```
+
+**In the release workflow**, add these repository secrets:
+
+| Secret | Value |
+|--------|-------|
+| `MAC_CERT_P12_BASE64` | the certificate and private key, exported from Keychain Access as `.p12`, then `base64 -i cert.p12` |
+| `MAC_CERT_PASSWORD` | the password given to that export |
+| `APPLE_API_KEY_P8` | the text of the `.p8` file |
+| `APPLE_API_KEY_ID` | the key ID |
+| `APPLE_API_ISSUER` | the issuer ID |
+
+Never commit the `.p12` or `.p8`.
+
 ## Software updates
 
 Packaged builds update themselves (`app.isPackaged`; dev runs, the headless
@@ -152,9 +191,11 @@ for Updates opens Settings on that tab. Terminals reach it through `/update`
   exit watchdog can cut short. A restart relaunches from a detached waiter
   that starts the new version once the old process is gone.
 - **Linux .deb** installs only on an explicit restart (dpkg asks for a password).
-- **macOS** builds are unsigned, so Squirrel.Mac cannot apply an update: the
-  window offers the DMG as a download instead. Once builds are signed, switch
-  `detectInstallKind()` in `app-updater.ts` to install in place.
+- **macOS**: the window offers the DMG as a download. Squirrel.Mac replaces an
+  app only with one signed by the same developer, so a copy installed before
+  builds were signed has to be replaced by hand once. After a signed release
+  is out, `detectInstallKind()` in `app-updater.ts` can install in place for
+  signed copies.
 
 A release must carry `latest*.yml` and the `.blockmap` files next to the
 installers (the release workflow uploads them). To try an update end to end

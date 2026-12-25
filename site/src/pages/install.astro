@@ -15,7 +15,7 @@ const v = rel.version || 'x.y.z';
 
 <Layout
   title="Install - Abject"
-  description="How to install Abject on Linux, Windows, and macOS. The questions people ask first, the warnings an unsigned app triggers, picking a model from fourteen providers, pairing your phone, where your data lives, building from source, and what to do when something goes wrong."
+  description="How to install Abject on Linux, Windows, and macOS. The questions people ask first, first-launch steps per platform, picking a model from fourteen providers, pairing your phone, where your data lives, building from source, and what to do when something goes wrong."
 >
   <Header />
   <main class="install">
@@ -28,7 +28,7 @@ const v = rel.version || 'x.y.z';
           <span class="hero-bar" aria-hidden="true"></span>
           <p class="lede">
             This page takes you from the download button to a desktop full of abjects you can
-            talk to. Most of it covers the two warnings an unsigned app triggers and the one
+            talk to. Most of it covers first-launch steps per platform and the one
             settings tab you fill in once.
           </p>
           <p class="hero-actions">
@@ -124,16 +124,8 @@ const v = rel.version || 'x.y.z';
             <h3 class="sub">macOS</h3>
             <ol class="steps">
               <li>Open the .dmg and drag Abject into Applications.</li>
-              <li>Open it once. macOS says it cannot verify the developer and offers only to move it to the Trash. Click <strong>Done</strong>, not Trash.</li>
-              <li class="key">Open <strong>System Settings, Privacy &amp; Security</strong>, scroll to the bottom, and click <strong>Open Anyway</strong> next to Abject. Confirm once.</li>
+              <li>Open Abject from Applications. macOS builds are signed and notarized by Apple, so it opens without a Gatekeeper workaround.</li>
             </ol>
-            <p>
-              Prefer the terminal? Clearing the quarantine flag does the same thing in one line:
-            </p>
-            <div class="code-win">
-              <div class="code-bar" aria-hidden="true">shell</div>
-              <pre><code>xattr -d com.apple.quarantine /Applications/Abject.app</code></pre>
-            </div>
             <p>
               Pick the build that matches your Mac: Apple Silicon for anything from 2020 on with an
               M-series chip, Intel otherwise (Apple menu, About This Mac). The download section

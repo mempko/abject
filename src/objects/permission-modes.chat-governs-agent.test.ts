@@ -53,7 +53,7 @@ class Endpoint extends Abject {
 const TURN = 'chat-turn-fixture-1';
 
 async function fixture() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'abject-chat-mode-'));
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'abject-chat-mode-')));
   const projectRoot = path.join(root, 'project');
   await fs.mkdir(projectRoot);
   const bus = new MessageBus(), registry = new Registry(), objects: Abject[] = [registry];

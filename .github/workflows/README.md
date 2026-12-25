@@ -73,8 +73,11 @@ Permissions: `contents: write` (the release) and `packages: write` (GHCR).
 - Package-manager manifests are not published here. After a release, fill
   them with `scripts/fill-manifests.mjs` and publish them by hand (see
   `packaging/README.md`).
-- The macOS desktop builds are unsigned and the headless macOS binary is
-  signed ad hoc only.
+- The macOS desktop app is signed and notarized when the repository has the
+  five secrets listed in [electron/README.md](../../electron/README.md)
+  ("Signing the Mac app"). With none of them the build warns and ships
+  unsigned; with only some it fails. The headless macOS binary is signed ad
+  hoc only.
 - The tag names the release and the image; the app and archive versions come
   from `package.json`. Tag the commit `release.mjs` made, so the two agree.
 
