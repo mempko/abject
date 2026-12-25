@@ -23,6 +23,14 @@ pipeline.
 
 ## Files
 
+- **benchmark-messaging.ts** (`node --expose-gc --import tsx scripts/benchmark-messaging.ts`)
+  measures mailbox bursts, routing, local requests, registration churn,
+  Registry discovery across a MessagePort and UI wire round trips. Each
+  timing is the median of five runs after warmup. With `--expose-gc` it
+  also measures the payload buffers still held by the caller and worker
+  bridge after a stand-in transport consumes 64 MiB of unanswered requests.
+  Run both revisions on the same host and Node version.
+
 - **package-headless.mjs** (`pnpm incarnate:headless`; `--server`, as
   `pnpm incarnate:server`, packages the desktop edition for a server instead:
   `release/abject-server-<version>-<os>-<arch>.tar.gz`, the same layout with
