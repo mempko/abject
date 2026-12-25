@@ -1,5 +1,18 @@
 [
   {
+    "version": "0.16.26",
+    "date": "2026-12-25",
+    "title": "A steadier build for the headless edition",
+    "summary": "This is a small maintenance release with no new features. The headless edition is now built on a fixed Node version (24.23.0), and the Mac download page on abject.world has been updated.",
+    "highlights": [
+      "The headless edition's single-file `abject` binary is now built on a fixed Node version (24.23.0), so every release ships the same runtime",
+      "Updated the Mac section of abject.world"
+    ],
+    "fixes": [
+      "Pinned the Node version used to build the headless edition, so the build no longer changes when a new Node version comes out"
+    ]
+  },
+  {
     "version": "0.16.25",
     "date": "2026-12-24",
     "title": "Signed for the Mac, at home in your shell",
