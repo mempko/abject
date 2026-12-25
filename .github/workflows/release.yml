@@ -168,9 +168,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Pin 24.23.0 for SEA packaging: Node 24.24.0 darwin-x64 breaks postject
+      # Mach-O thread-local layout (dyld: unsupported thread-local, larger than
+      # 4GB; nodejs/node#68460).
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: '24.23.0'
 
       - uses: pnpm/action-setup@v4
         with:
