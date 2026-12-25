@@ -47,7 +47,9 @@ with `bus:registered` and get the same routing.
 
 **Liveness.** The main bus pushes every registration and unregistration to
 all pool workers (`live:add` / `live:remove`), so `isRegistered()` inside a
-worker gives the same answer as on main.
+worker gives the same answer as on main. Both buses expose a local
+`removalVersion` that advances when a mailbox or route disappears. A Registry
+can reuse its last liveness check until this number or its own entries change.
 
 **Undeliverable messages.** When a recipient does not exist, a request gets a
 `RECIPIENT_NOT_FOUND` error reply at once (so `request()` fails fast instead of
@@ -126,7 +128,8 @@ inside a worker or goes straight to a peer worker.
   message is dropped and counted (`droppedFull`, `droppedClosed`) with a
   throttled warning. `receive()`, `tryReceive()`, `receiveTimeout(ms)`,
   `peek()`, `drain()`, `clear()`, `close()`. Invariant: never both queued
-  messages and waiters.
+  messages and waiters. Dequeues advance a cursor, release each consumed
+  message immediately and periodically compact the remaining queue.
 - **`PriorityMailbox`**: several mailboxes drained highest priority first.
 
 ### supervisor.ts
@@ -175,7 +178,9 @@ Defines the wire protocol (`WorkerInboundMessage`: `init`, `spawn`, `kill`,
 `bus:registered`, `bus:unregistered`, `worker:heap`, `error`, ...) and
 `WorkerHeapSample`. Tracks requests forwarded into the worker so that, if the
 worker dies, each caller gets a `WORKER_DEAD` error reply; requests to an
-already dead worker fail the same way. Hooks: `onLocalRegistered`,
+already dead worker fail the same way. Both the bridge and the direct
+peer path keep only the header and routing fields for failure replies, so
+waiting for a response does not pin the request payload. Hooks: `onLocalRegistered`,
 `onLocalUnregistered`, `onDead`, `onHeapSample`.
 
 ### dedicated-worker-bridge.ts

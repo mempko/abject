@@ -28,6 +28,8 @@ export interface MessageBusLike {
   unregister(objectId: AbjectId): void;
   send(message: AbjectMessage): void;
   isRegistered(objectId: AbjectId): boolean;
+  /** Changes whenever a live id may have disappeared. Omit to force revalidation on every query. */
+  readonly removalVersion?: number;
 }
 
 interface Subscription {
@@ -49,6 +51,8 @@ export class MessageBus implements MessageBusLike {
   /** Negotiated proxy routes; this bus owns them and copies them to every pool worker. */
   private proxyRoutes = new ProxyRouteTable();
   private messageCount = 0;
+  private removals = 0;
+  get removalVersion(): number { return this.removals; }
   private _running = false;
 
   // Worker parallelism — set of object IDs hosted in workers
@@ -92,11 +96,11 @@ export class MessageBus implements MessageBusLike {
 
   /** Re-send messages parked for an id whose registration just landed. */
   private flushPendingUnknown(objectId: AbjectId): void {
+    this.tombstones.delete(objectId);
     const parked = this.pendingUnknown.get(objectId);
     if (!parked) return;
     this.pendingUnknown.delete(objectId);
     clearTimeout(parked.timer);
-    this.tombstones.delete(objectId);
     for (const msg of parked.messages) this.send(msg);
   }
 
@@ -119,7 +123,7 @@ export class MessageBus implements MessageBusLike {
       mailbox.close();
     }
 
-    this.mailboxes.delete(objectId);
+    if (this.mailboxes.delete(objectId)) this.removals++;
 
     // Remove subscriptions for this object
     this.subscriptions = this.subscriptions.filter(
@@ -129,17 +133,22 @@ export class MessageBus implements MessageBusLike {
     resetSequence(objectId);
     this._workerPool?.broadcastLiveness(objectId, false);
 
-    // Dead recipients skip the registration grace window (and prune stale
-    // tombstones while we're here — the map stays tiny).
+    this.markUnregistered(objectId);
+    this.checkInvariants();
+  }
+
+  // Keep both worker and local tombstones in timestamp order. Only walk
+  // the expired prefix, even when thousands of objects stop together.
+  private markUnregistered(objectId: AbjectId): void {
     const now = Date.now();
+    this.tombstones.delete(objectId);
     this.tombstones.set(objectId, now);
     if (this.tombstones.size > 512) {
       for (const [id, t] of this.tombstones) {
-        if (now - t > MessageBus.TOMBSTONE_TTL_MS) this.tombstones.delete(id);
+        if (now - t <= MessageBus.TOMBSTONE_TTL_MS) break;
+        this.tombstones.delete(id);
       }
     }
-
-    this.checkInvariants();
   }
 
   /**
@@ -212,7 +221,8 @@ export class MessageBus implements MessageBusLike {
     }
 
     // Check if recipient exists locally
-    if (!recipient || !this.mailboxes.has(recipient)) {
+    const mailbox = this.mailboxes.get(recipient);
+    if (!recipient || !mailbox) {
       // Never-seen id (no fresh tombstone): its registration may still be in
       // flight from a worker — park briefly and retry when it lands.
       if (recipient && !this.recentlyUnregistered(recipient)) {
@@ -235,7 +245,6 @@ export class MessageBus implements MessageBusLike {
     }
 
     // Deliver to mailbox (non-blocking)
-    const mailbox = this.mailboxes.get(recipient)!;
     mailbox.send(message);
     this.messageCount++;
   }
@@ -355,6 +364,10 @@ export class MessageBus implements MessageBusLike {
       mailbox.close();
     }
     this.mailboxes.clear();
+    this.removals++;
+    for (const parked of this.pendingUnknown.values()) clearTimeout(parked.timer);
+    this.pendingUnknown.clear();
+    this.tombstones.clear();
     this.subscriptions = [];
     this.interceptors = [];
     this.proxyRoutes = new ProxyRouteTable();
@@ -427,8 +440,11 @@ export class MessageBus implements MessageBusLike {
    * Register an object ID as worker-hosted (lives in a Web Worker, not main thread).
    */
   registerWorkerObject(objectId: AbjectId): void {
-    this.workerObjects.add(objectId);
-    this._workerPool?.broadcastLiveness(objectId, true);
+    // The pool pre-registers a spawn, then its worker announces the same id.
+    if (!this.workerObjects.has(objectId)) {
+      this.workerObjects.add(objectId);
+      this._workerPool?.broadcastLiveness(objectId, true);
+    }
     this.flushPendingUnknown(objectId);
   }
 
@@ -436,9 +452,11 @@ export class MessageBus implements MessageBusLike {
    * Unregister a worker-hosted object.
    */
   unregisterWorkerObject(objectId: AbjectId): void {
-    this.workerObjects.delete(objectId);
-    this._workerPool?.broadcastLiveness(objectId, false);
-    this.tombstones.set(objectId, Date.now());
+    if (this.workerObjects.delete(objectId)) {
+      this.removals++;
+      this._workerPool?.broadcastLiveness(objectId, false);
+    }
+    this.markUnregistered(objectId);
   }
 
   /**
@@ -464,7 +482,7 @@ export class MessageBus implements MessageBusLike {
    */
   unregisterDedicatedBridge(objectId: AbjectId): void {
     this.dedicatedBridges.delete(objectId);
-    this.workerObjects.delete(objectId);
+    if (this.workerObjects.delete(objectId)) this.removals++;
     this._workerPool?.broadcastLiveness(objectId, false);
   }
 

@@ -72,7 +72,11 @@ registers under its own manifest name: `LLMObject` registers as `LLM`.
 Objects find each other through their registry: `discoverDep(name)` and
 `requireDep(name)` on Abject. A WorkspaceRegistry answers from its own objects
 and falls back to the global Registry on a miss, so a workspace object reaches
-its workspace's services and the global ones by the same call.
+its workspace's services and the global ones by the same call. The
+`discover` message returns full registrations by default. With `idsOnly: true`
+it returns `{ id }` entries in the same order, after applying the same filters,
+fallback and caller visibility checks. A query still needs a name, interface
+or tags.
 
 ### Building a workspace
 

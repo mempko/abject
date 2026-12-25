@@ -62,7 +62,9 @@ function createBaseMessage<T>(
   from: AbjectId,
   to: AbjectId,
   payload: T,
-  options: MessageOptions & { method?: string } = {}
+  method: string | undefined,
+  correlationId?: MessageId,
+  negotiationId?: AgreementId,
 ): AbjectMessage<T> {
   requireNonEmpty(from, 'from');
   requireNonEmpty(to, 'to');
@@ -70,7 +72,7 @@ function createBaseMessage<T>(
   return {
     header: {
       messageId: createMessageId(),
-      correlationId: options.correlationId,
+      correlationId,
       sequenceNumber: getNextSequence(from),
       timestamp: getTimestamp(),
       type,
@@ -78,12 +80,12 @@ function createBaseMessage<T>(
     routing: {
       from,
       to,
-      method: options.method,
+      method,
     },
     payload,
     protocol: {
       version: PROTOCOL_VERSION,
-      negotiationId: options.negotiationId,
+      negotiationId,
     },
   };
 }
@@ -96,14 +98,11 @@ export function request<T>(
   to: AbjectId,
   method: string,
   payload: T,
-  options: MessageOptions = {}
+  options?: MessageOptions
 ): AbjectMessage<T> {
   requireNonEmpty(method, 'method');
 
-  return createBaseMessage('request', from, to, payload, {
-    ...options,
-    method,
-  });
+  return createBaseMessage('request', from, to, payload, method, options?.correlationId, options?.negotiationId);
 }
 
 /**
@@ -112,7 +111,7 @@ export function request<T>(
 export function reply<T>(
   originalMessage: AbjectMessage,
   payload: T,
-  options: MessageOptions = {}
+  options?: MessageOptions
 ): AbjectMessage<T> {
   require(
     originalMessage.header.type === 'request',
@@ -124,11 +123,9 @@ export function reply<T>(
     originalMessage.routing.to,
     originalMessage.routing.from,
     payload,
-    {
-      ...options,
-      correlationId: originalMessage.header.messageId,
-      method: originalMessage.routing.method,
-    }
+    originalMessage.routing.method,
+    originalMessage.header.messageId,
+    options?.negotiationId,
   );
 }
 
@@ -140,21 +137,18 @@ export function event<T>(
   to: AbjectId,
   eventName: string,
   payload: T,
-  options: MessageOptions = {}
+  options?: MessageOptions
 ): AbjectMessage<T> {
   requireNonEmpty(eventName, 'eventName');
 
-  return createBaseMessage('event', from, to, payload, {
-    ...options,
-    method: eventName,
-  });
+  return createBaseMessage('event', from, to, payload, eventName, options?.correlationId, options?.negotiationId);
 }
 
 /**
  * Create an error message in response to a request.
  */
 export function error(
-  originalMessage: AbjectMessage,
+  originalMessage: Pick<AbjectMessage, 'header' | 'routing'>,
   code: string,
   message: string,
   details?: unknown
@@ -173,10 +167,8 @@ export function error(
     originalMessage.routing.to,
     originalMessage.routing.from,
     errorPayload,
-    {
-      correlationId: originalMessage.header.messageId,
-      method: originalMessage.routing.method,
-    }
+    originalMessage.routing.method,
+    originalMessage.header.messageId,
   );
 }
 
@@ -213,10 +205,8 @@ export function errorFromException(
     originalMessage.routing.to,
     originalMessage.routing.from,
     errorPayload,
-    {
-      correlationId: originalMessage.header.messageId,
-      method: originalMessage.routing.method,
-    }
+    originalMessage.routing.method,
+    originalMessage.header.messageId,
   );
 }
 

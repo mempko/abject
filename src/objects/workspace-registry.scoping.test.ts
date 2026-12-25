@@ -260,3 +260,15 @@ test("P0-3: the global catalog cache tracks the fallback registry's changed even
   await late.stop();
   await h.stop();
 });
+
+test('compact discovery projects only visible matches and still requires a filter', async t => {
+  const h = await harness();
+  t.after(h.stop);
+  const compact = { tags: ['test'], idsOnly: true };
+  assert.deepEqual(await h.peerCaller.ask(h.wsReg.id, 'discover', compact), [{ id: h.exposed.id }]);
+  const fallback = { name: 'HttpClientLike', idsOnly: true };
+  assert.deepEqual(await h.localCaller.ask(h.wsReg.id, 'discover', fallback), [{ id: h.globalObj.id }]);
+  assert.deepEqual(await h.peerCaller.ask(h.wsReg.id, 'discover', fallback), []);
+  await assert.rejects(h.localCaller.ask(h.wsReg.id, 'discover', { idsOnly: true }), /no filter/);
+  await assert.rejects(h.localCaller.ask(h.wsReg.id, 'discover', { name: 'PublicNotes', idsOnly: 'yes' }), /boolean/);
+});

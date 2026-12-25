@@ -107,8 +107,10 @@ handler runs after the built-in one; the others are overwritten, so customize
 - `rejectPendingRequestsTo()`, `rejectPendingRequest()`, `resetRequestTimeout()`
   manage outstanding requests by hand.
 
-**Discovery.** `discoverDep(name)` asks the Registry once and returns `null`
-when absent; `requireDep(name, { timeoutMs })` retries with backoff (default
+**Discovery.** `discoverDep(name)` sends the Registry a `discover` request
+with `{ name, idsOnly: true }` and returns the first matching id or `null`.
+The compact reply avoids copying manifests between workers.
+`requireDep(name, { timeoutMs })` retries with backoff (default
 10s) and throws, for hard dependencies whose registration may lag;
 `resolveDep(name, cached)` discovers only when the cached id is missing. The
 Registry id comes from `setRegistryHint()` / the `registryHint` init argument,

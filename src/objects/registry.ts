@@ -33,7 +33,7 @@ const log = new Log('Registry');
 
 const REGISTRY_INTERFACE = 'abjects:registry' as InterfaceId;
 
-/** The only keys a DiscoveryQuery may carry. */
+/** Only these filters narrow a search. idsOnly selects the reply shape. */
 const DISCOVERY_QUERY_KEYS = ['name', 'interface', 'tags'] as const;
 
 /**
@@ -54,7 +54,11 @@ function validateDiscoveryQuery(query: unknown): void {
     throw new Error(`Registry.discover: query must be an object. ${hint}`);
   }
   const keys = Object.keys(query as Record<string, unknown>);
-  const unknown = keys.filter((k) => !(DISCOVERY_QUERY_KEYS as readonly string[]).includes(k));
+  const unknown = keys.filter((k) => k !== 'idsOnly' && !(DISCOVERY_QUERY_KEYS as readonly string[]).includes(k));
+  const { idsOnly } = query as { idsOnly?: unknown };
+  if (idsOnly !== undefined && typeof idsOnly !== 'boolean') {
+    throw new Error('Registry.discover: idsOnly must be a boolean');
+  }
   if (unknown.length > 0) {
     throw new Error(
       `Registry.discover: unknown query field${unknown.length > 1 ? 's' : ''} ${unknown.map((k) => `'${k}'`).join(', ')} (nothing was matched). ${hint}`,
@@ -83,6 +87,7 @@ export interface RegistryState {
  */
 export class Registry extends Abject {
   private objects: Map<AbjectId, ObjectRegistration> = new Map();
+  private reconciledVersion?: number;
   private byInterface: Map<InterfaceId, Set<AbjectId>> = new Map();
   private byName: Map<string, Set<AbjectId>> = new Map();
   private byTypeId: Map<TypeId, AbjectId> = new Map();
@@ -163,17 +168,23 @@ export class Registry extends Abject {
               },
               {
                 name: 'discover',
-                description: 'Find Abjects by EXACT structured filters, returning their full registrations (manifests included — a big payload). The query is an object with these keys and NO others: { name?: exact registered/manifest name, interface?: exact interface id, tags?: string[] (must have ALL) }. It is NOT free text: `{ query: "canvas" }` or `{ name: "something 3D" }` will not fuzzy-match anything. To look something up by rough name or by what it DOES, use `search` (cheap ranked substring match) or `ask` (semantic question) instead — reach for discover only when you already know the exact name/interface/tag and want the full registration.',
+                description: 'Find Abjects by EXACT structured filters, returning full registrations by default. Pass idsOnly: true for lightweight { id } entries. Filters: { name?: exact registered/manifest name, interface?: exact interface id, tags?: string[] (must have ALL) }. It is NOT free text: `{ query: "canvas" }` or `{ name: "something 3D" }` will not fuzzy-match anything. To look something up by rough name or by what it DOES, use `search` (cheap ranked substring match) or `ask` (semantic question) instead — use discover when you know the exact name, interface or tag.',
                 parameters: [
                   {
                     name: 'query',
                     type: { kind: 'reference', reference: 'DiscoveryQuery' },
-                    description: 'Structured filter: { name?, interface?, tags? }. Unknown keys are rejected. Example: { name: "WidgetManager" } or { tags: ["capability"] }.',
+                    description: 'Structured filter: { name?, interface?, tags?, idsOnly?: boolean }. Unknown keys are rejected. Example: { name: "WidgetManager" } or { tags: ["capability"] }.',
                   },
                 ],
                 returns: {
                   kind: 'array',
-                  elementType: { kind: 'reference', reference: 'ObjectRegistration' },
+                  elementType: {
+                    kind: 'union',
+                    variants: [
+                      { kind: 'reference', reference: 'ObjectRegistration' },
+                      { kind: 'object', properties: { id: { kind: 'primitive', primitive: 'string' } } },
+                    ],
+                  },
                 },
               },
               {
@@ -368,7 +379,7 @@ If a caller is asking you ("what is the AbjectId for X?", "which object can do Y
 2. \`findCapable({ need, limit? })\` — Structured "which object does X": ranked \`{ id, name, description, methods, p }\` matches judged over the whole catalog. Use it when code needs ids rather than prose.
 3. \`search({ query, limit? })\` — Compact text search over names, descriptions, tags, and method names (case-insensitive substring). Returns a small ranked list of \`{ id, name, typeId?, description, matchedOn }\`. The cheapest programmatic way to locate an object by rough name or capability.
 4. \`listSummaries()\` — Lightweight list of \`{ id, name, typeId?, description, methods[], tags? }\` for every registered object. Cheap and LLM-friendly.
-5. \`discover({ name?, interface?, tags? })\` — Structured query, returns full \`ObjectRegistration[]\`. Heavy — each entry includes every method's parameter and return schema. Use only when a caller truly needs the full manifest shape. EXACT match only: those three keys are the whole vocabulary, and free text (\`{ query: 'canvas' }\`, or a name like \`'something 3D'\`) matches nothing and is REJECTED with an error. Rough names and "what can do X" belong in \`search\` or \`ask\`.
+5. \`discover({ name?, interface?, tags?, idsOnly? })\` — Exact structured filters. Set \`idsOnly: true\` for lightweight \`{ id }\` entries. By default each registration includes every method's parameter and return schema. Only name, interface and tags are filters, and free text (\`{ query: 'canvas' }\`, or a name like \`'something 3D'\`) matches nothing and is REJECTED with an error. Rough names and "what can do X" belong in \`search\` or \`ask\`.
 6. \`lookup({ objectId })\` — Full \`ObjectRegistration\` for one object. Use when you already have an AbjectId and need the full manifest.
 7. \`list()\` — Full \`ObjectRegistration[]\` of every object. Heavy. Intended for UI/catalog tooling (AppExplorer, ProcessExplorer), NOT for LLM-driven discovery. Do not suggest this to agents — recommend \`ask\`, \`search\`, or \`listSummaries\` instead.
 
@@ -517,7 +528,7 @@ Each line shows one registered object: id, name, description, and non-meta metho
       return this.unregisterObject(objectId);
     });
 
-    this.on('lookup', async (msg: AbjectMessage) => {
+    this.on('lookup', (msg: AbjectMessage) => {
       this.reconcileDeadEntries();
       const { objectId } = msg.payload as { objectId: AbjectId };
       const reg = this.lookupObject(objectId);
@@ -528,8 +539,10 @@ Each line shows one registered object: id, name, description, and non-meta metho
 
     this.on('discover', async (msg: AbjectMessage) => {
       this.reconcileDeadEntries();
-      const query = msg.payload as DiscoveryQuery;
-      validateDiscoveryQuery(query);
+      validateDiscoveryQuery(msg.payload);
+      // Keep full registrations through fallback and exposure checks, which
+      // can depend on the name and typeId. Project only the final reply.
+      const { idsOnly, ...query } = msg.payload as DiscoveryQuery;
       let results = await this.handleDiscover(query);
       // Looking a sleeping object up by name wakes it (a schedule's dep(name)
       // reaches it the same as a running one).
@@ -538,7 +551,8 @@ Each line shows one registered object: id, name, description, and non-meta metho
           && (!query.tags?.length || query.tags.every((t) => (a.manifest.tags ?? []).includes(t))));
         if (sleeper && await this.wakeAsleep(sleeper.typeId)) results = await this.handleDiscover(query);
       }
-      return this.filterForCaller(results, msg.routing.from);
+      const visible = this.filterForCaller(results, msg.routing.from);
+      return idsOnly ? visible.map(({ id }) => ({ id })) : visible;
     });
 
     // Structured capability lookup (site registry.find): a decision model picks
@@ -827,6 +841,7 @@ Each line shows one registered object: id, name, description, and non-meta metho
     };
 
     this.objects.set(objectId, registration);
+    this.reconciledVersion = undefined;
 
     // Index by typeId
     if (typeId) {
@@ -873,6 +888,11 @@ Each line shows one registered object: id, name, description, and non-meta metho
   private reconcileDeadEntries(): void {
     let bus: MessageBusLike;
     try { bus = this.bus; } catch { return; }
+    // A completed sweep stays valid until this catalog gains or replaces
+    // an entry, or a mailbox/route disappears. Never cache query results or
+    // caller visibility. Buses without a version still get a full sweep.
+    const version = bus.removalVersion;
+    if (version !== undefined && version === this.reconciledVersion) return;
     const deadIds: AbjectId[] = [];
     for (const [id, reg] of this.objects) {
       // Skip self and core system objects (see note above).
@@ -882,6 +902,8 @@ Each line shows one registered object: id, name, description, and non-meta metho
       if (reg.manifest?.tags?.includes('core')) continue;
       if (!bus.isRegistered(id)) deadIds.push(id);
     }
+    // Publish before notifying subscribers, which may invalidate it again.
+    this.reconciledVersion = version;
     // Every query runs this first, so one bad entry must not fail them all.
     for (const id of deadIds) {
       const reg = this.objects.get(id);
@@ -1103,6 +1125,7 @@ Each line shows one registered object: id, name, description, and non-meta metho
 
     // Update
     reg.manifest = manifest;
+    this.reconciledVersion = undefined; // The core exemption may have changed.
 
     // Re-index
     const newIfaceId = manifest.interface.id;

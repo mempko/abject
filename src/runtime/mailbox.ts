@@ -12,7 +12,10 @@ const log = new Log('Mailbox');
  * A bounded async message queue.
  */
 export class Mailbox {
-  private queue: AbjectMessage[] = [];
+  // Advance a cursor instead of shifting the entire backlog on each receive.
+  // Clear consumed slots immediately, even if the queue never empties.
+  private queue: (AbjectMessage | undefined)[] = [];
+  private head = 0;
   private waiters: { resolve: (msg: AbjectMessage) => void; reject: (err: Error) => void }[] = [];
   private closed = false;
   private _droppedClosed = 0;
@@ -36,18 +39,17 @@ export class Mailbox {
       }
       return;
     }
-    if (this.queue.length >= this.maxSize) {
+    if (this.isFull) {
       this._droppedFull++;
       if (this._droppedFull === 1 || this._droppedFull % 100 === 0) {
         log.warn(
-          `drop: full mailbox (to=${message.routing.to}, method=${message.routing.method ?? ''}, type=${message.header.type}, size=${this.queue.length}/${this.maxSize}, total=${this._droppedFull})`
+          `drop: full mailbox (to=${message.routing.to}, method=${message.routing.method ?? ''}, type=${message.header.type}, size=${this.size}/${this.maxSize}, total=${this._droppedFull})`
         );
       }
       return;
     }
-    const waiter = this.waiters.shift();
-    if (waiter) {
-      waiter.resolve(message);
+    if (this.waiters.length) {
+      this.waiters.shift()!.resolve(message);
     } else {
       this.queue.push(message);
     }
@@ -70,11 +72,10 @@ export class Mailbox {
   /**
    * Receive the next message, blocking if empty.
    */
-  async receive(): Promise<AbjectMessage> {
-    const msg = this.queue.shift();
-    if (msg) {
-      return msg;
-    }
+  receive(): Promise<AbjectMessage> {
+    const msg = this.tryReceive();
+    if (msg) return Promise.resolve(msg);
+    if (this.closed) return Promise.reject(new Error('Mailbox closed'));
 
     return new Promise((resolve, reject) => {
       this.waiters.push({ resolve, reject });
@@ -86,7 +87,18 @@ export class Mailbox {
    * Returns undefined if no message is available.
    */
   tryReceive(): AbjectMessage | undefined {
-    return this.queue.shift();
+    if (this.isEmpty) return undefined;
+    const message = this.queue[this.head];
+    this.queue[this.head++] = undefined;
+    if (this.head === this.queue.length) {
+      this.queue.length = 0;
+      this.head = 0;
+    } else if (this.head >= 64 && this.head >= this.size) {
+      // Compact only after at least as many removals as remaining entries.
+      this.queue = this.queue.slice(this.head);
+      this.head = 0;
+    }
+    return message;
   }
 
   /**
@@ -97,7 +109,7 @@ export class Mailbox {
     require(!this.closed, 'Mailbox is closed');
     requirePositive(timeoutMs, 'timeoutMs');
 
-    const msg = this.queue.shift();
+    const msg = this.tryReceive();
     if (msg) {
       return msg;
     }
@@ -141,28 +153,28 @@ export class Mailbox {
    * Peek at the next message without removing it.
    */
   peek(): AbjectMessage | undefined {
-    return this.queue[0];
+    return this.queue[this.head];
   }
 
   /**
    * Get the current queue size.
    */
   get size(): number {
-    return this.queue.length;
+    return this.queue.length - this.head;
   }
 
   /**
    * Check if the mailbox is empty.
    */
   get isEmpty(): boolean {
-    return this.queue.length === 0;
+    return this.head === this.queue.length;
   }
 
   /**
    * Check if the mailbox is full.
    */
   get isFull(): boolean {
-    return this.queue.length >= this.maxSize;
+    return this.size >= this.maxSize;
   }
 
   /**
@@ -196,7 +208,9 @@ export class Mailbox {
    * Clear all messages from the queue.
    */
   clear(): AbjectMessage[] {
-    const messages = this.queue.splice(0);
+    const messages = this.drain();
+    this.queue = [];
+    this.head = 0;
     ensure(this.queue.length === 0, 'Queue must be empty after clear');
     return messages;
   }
@@ -205,21 +219,21 @@ export class Mailbox {
    * Get all messages without removing them.
    */
   drain(): AbjectMessage[] {
-    return [...this.queue];
+    return this.queue.slice(this.head) as AbjectMessage[];
   }
 
   /**
    * Check class invariants.
    */
   private checkInvariants(): void {
-    invariant(this.queue.length >= 0, 'Queue length must be non-negative');
+    invariant(this.size >= 0, 'Queue length must be non-negative');
     invariant(
-      this.queue.length <= this.maxSize,
+      this.size <= this.maxSize,
       'Queue length must not exceed maxSize'
     );
     invariant(this.waiters.length >= 0, 'Waiter count must be non-negative');
     invariant(
-      this.queue.length === 0 || this.waiters.length === 0,
+      this.isEmpty || this.waiters.length === 0,
       'Cannot have both queued messages and waiters'
     );
   }

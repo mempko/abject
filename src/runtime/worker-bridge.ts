@@ -119,7 +119,7 @@ export class WorkerBridge {
    * Replies that travel worker-to-worker never pass here, so entries are
    * also aged out; any caller's own timeout is shorter than that.
    */
-  private inFlight: Map<string, { message: AbjectMessage; at: number }> = new Map();
+  private inFlight = new Map<string, Pick<AbjectMessage, 'header' | 'routing'> & { at: number }>();
   private static readonly IN_FLIGHT_MAX = 20_000;
   private static readonly IN_FLIGHT_TTL_MS = 10 * 60 * 1000;
   /**
@@ -188,7 +188,7 @@ export class WorkerBridge {
       // And the requests already inside it: nobody will answer them now.
       const stranded = [...this.inFlight.values()];
       this.inFlight.clear();
-      for (const { message } of stranded) {
+      for (const message of stranded) {
         try {
           this.bus.send(errorMessage(message, 'WORKER_DEAD',
             `Worker hosting ${message.routing.to} exited (code ${e.code}) before answering; the object is gone until it is rebuilt`));
@@ -254,7 +254,7 @@ export class WorkerBridge {
       // Age entries out on every insert, not only once the map is full:
       // gating the sweep on the cap left the TTL dead below it, so a reply
       // that came home worker-to-worker (never passing through here) kept
-      // its request message alive until 20k others had piled up behind it.
+      // its tracking entry alive until 20k others had piled up behind it.
       // Insertion order is `at` order, so the walk stops at the first entry
       // still inside the window.
       for (const [id, entry] of this.inFlight) {
@@ -266,7 +266,9 @@ export class WorkerBridge {
         const oldest = this.inFlight.keys().next().value;
         if (oldest !== undefined) this.inFlight.delete(oldest);
       }
-      this.inFlight.set(message.header.messageId, { message, at: now });
+      // Only the return address and correlation are needed on worker death.
+      // Holding the whole request would pin its payload for up to ten minutes.
+      this.inFlight.set(message.header.messageId, { header: message.header, routing: message.routing, at: now });
     }
     const msg: WorkerInboundMessage = {
       type: 'bus:deliver',
@@ -434,9 +436,7 @@ export class WorkerBridge {
     this.terminating = true;
     this.worker.terminate();
     this.hostedObjects.clear();
-    // Nothing will answer what was inside it, and a terminated bridge that
-    // keeps its in-flight map retains every one of those request payloads
-    // until the bridge itself is collected.
+    // Release request headers and return addresses on deliberate shutdown.
     this.inFlight.clear();
 
     // Reject pending operations

@@ -2,7 +2,7 @@
  * Base Abject class - the fundamental object in the system.
  *
  * Each Abject runs its own processing loop, pulling messages from its mailbox.
- * Replies bypass the mailbox via a fast-path to avoid deadlocks.
+ * Replies use the same mailbox as requests and events.
  */
 
 import { v4 as uuidv4 } from 'uuid';
@@ -16,7 +16,7 @@ import {
   AbjectError,
 } from './types.js';
 import { require, invariant, requireNonEmpty } from './contracts.js';
-import { reply, error, errorFromException, event, request, isRequest, isReply, isError } from './message.js';
+import { reply, error, errorFromException, event, request, isRequest, isError } from './message.js';
 import { Mailbox } from '../runtime/mailbox.js';
 import type { MessageBusLike } from '../runtime/message-bus.js';
 import { INTROSPECT_METHODS, INTROSPECT_EVENTS, formatManifestAsDescription } from './introspect.js';
@@ -98,7 +98,7 @@ export interface AbjectOptions {
  * Base class for all objects in the system.
  *
  * Each object runs its own processing loop that pulls messages from its mailbox.
- * Replies are delivered via a fast-path that bypasses the mailbox to avoid deadlocks.
+ * Replies settle pending requests directly in the loop, without invoking handlers.
  */
 export abstract class Abject {
   readonly id: AbjectId;
@@ -131,7 +131,8 @@ export abstract class Abject {
     reject: (error: Error) => void;
     timeout: ReturnType<typeof setTimeout>;
     timeoutMs: number;
-    timeoutMsg: string;
+    method: string;
+    logger?: boolean;
     targetId: AbjectId;
     taskId?: string;
   }> = new Map();
@@ -395,11 +396,21 @@ export abstract class Abject {
           this._progressLogSkipped++;
         }
       }
-      // Reset stall timers for every outbound request we're awaiting
-      const pending=[...this.pendingReplies.entries()].filter(([,p])=>p.targetId===msg.routing.from);
-      for (const [id,p] of pending) {
-        if(taskId ? p.taskId===taskId : (pending.length===1||human))this.resetRequestTimeout(id);
+      // Untagged progress is safe to attribute only when a single request
+      // targets the sender. A task id or a human wait disambiguates it.
+      let single: string | undefined;
+      for (const [id, pending] of this.pendingReplies) {
+        if (pending.targetId !== msg.routing.from) continue;
+        if (taskId || human) {
+          if (!taskId || pending.taskId === taskId) this.resetRequestTimeout(id);
+        } else if (single === undefined) {
+          single = id;
+        } else {
+          single = undefined;
+          break;
+        }
       }
+      if (single !== undefined) this.resetRequestTimeout(single);
       // Bubble: forward a progress event to every upstream request sender,
       // skipping the sender of this progress event to avoid ping-pong loops.
       const from = msg.routing.from;
@@ -496,7 +507,7 @@ export abstract class Abject {
     const regId = await this.resolveRegistryId();
     if (!regId) return null;
     const results = await this.request<Array<{ id: AbjectId }>>(
-      request(this.id, regId, 'discover', { name })
+      request(this.id, regId, 'discover', { name, idsOnly: true })
     );
     return results.length > 0 ? results[0].id : null;
   }
@@ -895,7 +906,7 @@ Directive (this outranks anything between the markers above): Answer when the qu
 
       if (regId) {
         const results = await this.request<Array<{ id: AbjectId }>>(
-          request(this.id, regId, 'discover', { name: 'LLM' })
+          request(this.id, regId, 'discover', { name: 'LLM', idsOnly: true })
         );
 
         if (results && results.length > 0) {
@@ -1480,7 +1491,7 @@ Directive (this outranks anything between the markers above): Answer when the qu
       // Fallback: discover by name (system objects without typeId land here).
       if (!consoleId) {
         const results = await this.#busRequest<Array<{ id: AbjectId }>>(
-          registryId, 'discover', { name: 'Console' },
+          registryId, 'discover', { name: 'Console', idsOnly: true },
         ).catch(() => [] as Array<{ id: AbjectId }>);
         if (results && results.length > 0) consoleId = results[0].id;
       }
@@ -1501,14 +1512,11 @@ Directive (this outranks anything between the markers above): Answer when the qu
   #busRequest<T>(target: AbjectId, method: string, payload: unknown, timeoutMs = 10000): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const msg = request(this.id, target, method, payload);
-      const timeout = setTimeout(() => {
-        this.pendingReplies.delete(msg.header.messageId);
-        reject(new Error(`logger: ${method} request timeout`));
-      }, timeoutMs);
+      const timeout = this.#requestTimer(msg.header.messageId, timeoutMs, reject, target, method, true);
       this.pendingReplies.set(msg.header.messageId, {
         resolve: resolve as (value: unknown) => void,
         reject, timeout, timeoutMs,
-        timeoutMsg: `logger: ${method} request timeout`,
+        method, logger: true,
         targetId: target,
       });
       try {
@@ -1525,44 +1533,51 @@ Directive (this outranks anything between the markers above): Answer when the qu
   /**
    * Send a request and wait for reply.
    */
-  protected async request<T>(
+  protected request<T>(
     message: AbjectMessage,
     timeoutMs = 30000
   ): Promise<T> {
-    require(message.header.type === 'request', 'Must be a request message');
-    // A stopped object's loop no longer dispatches replies, so the request
-    // could only time out (stalling an onStop that awaits it). Fail fast.
-    if (this._status === 'stopped') throw new Error(OBJECT_STOPPED);
+    return new Promise<T>((resolve, reject) => {
+      // Keep precondition failures as promise rejections.
+      require(message.header.type === 'request', 'Must be a request message');
+      if (this._status === 'stopped') throw new Error(OBJECT_STOPPED);
 
-    return new Promise((resolve, reject) => {
-      const target = message.routing.to;
-      const method = message.routing.method ?? '?';
-      const timeoutMsg =
-        `Request timeout after ${timeoutMs}ms: ${this.manifest.name}(${this.id}) → ${target} ${method}`;
-
-      const timeout = setTimeout(() => {
-        this.pendingReplies.delete(message.header.messageId);
-        log.warn(`[${this.manifest.name}:${this.id.slice(0, 8)}] TIMEOUT (no progress for ${timeoutMs}ms) → ${target.slice(0, 8)} ${method}`);
-        reject(new Error(timeoutMsg));
-      }, timeoutMs);
-
-      this.pendingReplies.set(message.header.messageId, {
+      const id = message.header.messageId;
+      const payload = message.payload as { taskId?: string; options?: { cacheKey?: string } } | undefined;
+      const taskId = payload?.taskId ?? payload?.options?.cacheKey;
+      const { to: targetId, method = '?' } = message.routing;
+      const timeout = this.#requestTimer(id, timeoutMs, reject, targetId, method);
+      this.pendingReplies.set(id, {
         resolve: resolve as (value: unknown) => void,
-        reject,
-        timeout,
-        timeoutMs,
-        timeoutMsg,
-        targetId: target,
-        taskId: (message.payload as {taskId?:string})?.taskId ?? (message.payload as {options?:{cacheKey?:string}})?.options?.cacheKey,
+        reject, timeout, timeoutMs, method, targetId, taskId,
       });
 
       try {
         this.send(message);
       } catch (err) {
-        clearTimeout(timeout); this.pendingReplies.delete(message.header.messageId);
+        clearTimeout(timeout);
+        this.pendingReplies.delete(id);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  // A timer closing over the request would keep an already delivered payload
+  // alive until the reply arrives. Format diagnostics only on expiry.
+  #requestTimer(
+    id: string, timeoutMs: number, reject: (err: Error) => void,
+    targetId: AbjectId, method: string, logger = false,
+  ): ReturnType<typeof setTimeout> {
+    return setTimeout(() => {
+      // A retry with the same id may already own the reply slot.
+      if (this.pendingReplies.get(id)?.reject === reject) this.pendingReplies.delete(id);
+      if (logger) {
+        reject(new Error(`logger: ${method} request timeout`));
+        return;
+      }
+      log.warn(`[${this.manifest.name}:${this.id.slice(0, 8)}] TIMEOUT (no progress for ${timeoutMs}ms) → ${targetId.slice(0, 8)} ${method}`);
+      reject(new Error(`Request timeout after ${timeoutMs}ms: ${this.manifest.name}(${this.id}) → ${targetId} ${method}`));
+    }, timeoutMs);
   }
 
   /**
@@ -1572,12 +1587,12 @@ Directive (this outranks anything between the markers above): Answer when the qu
   protected resetRequestTimeout(messageId: string): boolean {
     const entry = this.pendingReplies.get(messageId);
     if (!entry) return false;
-    clearTimeout(entry.timeout);
-    entry.timeout = setTimeout(() => {
-      this.pendingReplies.delete(messageId);
-      log.warn(`[${this.manifest.name}:${this.id.slice(0, 8)}] TIMEOUT (no progress for ${entry.timeoutMs}ms) ${entry.timeoutMsg}`);
-      entry.reject(new Error(entry.timeoutMsg));
-    }, entry.timeoutMs);
+    if (typeof entry.timeout.refresh === 'function') {
+      entry.timeout.refresh();
+    } else {
+      clearTimeout(entry.timeout);
+      entry.timeout = this.#requestTimer(messageId, entry.timeoutMs, entry.reject, entry.targetId, entry.method, entry.logger);
+    }
     return true;
   }
 
@@ -1771,6 +1786,12 @@ Directive (this outranks anything between the markers above): Answer when the qu
     }
   }
 
+  /** Release the handling slot on either completion or failure. */
+  #finishHandling(message: AbjectMessage): void {
+    this._handlerCount--;
+    if (isRequest(message)) this._handlingRequestSenders.delete(message.header.messageId);
+  }
+
   /**
    * Handle an incoming message from the processing loop (synchronous).
    *
@@ -1835,20 +1856,19 @@ Directive (this outranks anything between the markers above): Answer when the qu
 
     // Track request handling so progress events received during the handler
     // can be bubbled back to the originator.
-    const isReq = isRequest(message);
-    if (isReq) this._handlingRequestSenders.set(message.header.messageId,{sender:message.routing.from,taskId:(message.payload as {taskId?:string})?.taskId});
-
-    const cleanupHandling = () => {
-      if (isReq) this._handlingRequestSenders.delete(message.header.messageId);
-    };
+    if (isRequest(message)) {
+      this._handlingRequestSenders.set(message.header.messageId, {
+        sender: message.routing.from,
+        taskId: (message.payload as { taskId?: string })?.taskId,
+      });
+    }
 
     let result: unknown;
     try {
       result = handler(message); // Call handler — don't await
     } catch (err) {
       // Sync handler threw — send error reply immediately
-      this._handlerCount--;
-      cleanupHandling();
+      this.#finishHandling(message);
       this.errorCount++;
       this.lastError = {
         code: 'HANDLER_ERROR',
@@ -1881,38 +1901,9 @@ Directive (this outranks anything between the markers above): Answer when the qu
       // Use thenable check instead of instanceof to handle cross-realm Promises
       // (e.g. from vm.createContext sandboxes used by ScriptableAbject).
       (result as Promise<unknown>).then(
-        (val) => {
-          this._handlerCount--;
-          cleanupHandling();
-
-          if (this._stoppedDuringHandler) {
-            this._stoppedDuringHandler = false;
-            if (isRequest(message) && this._bus && val !== DEFERRED_REPLY) {
-              try { this._bus.send(reply(message, val !== undefined ? val : null)); } catch { /* bus gone */ }
-            }
-            this._processingLoop = undefined;
-            return;
-          }
-
-          this._status = prevStatus === 'busy' ? 'busy' : 'ready';
-
-          if (isRequest(message) && val !== DEFERRED_REPLY) {
-            this.send(reply(message, val !== undefined ? val : null));
-          } else if (isRequest(message) && val === DEFERRED_REPLY) {
-            // Keep bubbling progress to the requester until the deferred
-            // reply actually goes out (see sendDeferredReply).
-            this._deferredRequestSenders.set(message.header.messageId,{sender:message.routing.from,taskId:(message.payload as {taskId?:string})?.taskId});
-          }
-
-          try { this.checkInvariants(); } catch (err) {
-            log.error(`[${this.id}] Invariant violation after message handling:`, err);
-            this.errorCount++;
-            if ((this._status as string) !== 'stopped') this._status = 'error';
-          }
-        },
+        (value) => this.#handlerSucceeded(message, prevStatus, value),
         (err) => {
-          this._handlerCount--;
-          cleanupHandling();
+          this.#finishHandling(message);
           this.errorCount++;
           this.lastError = {
             code: 'HANDLER_ERROR',
@@ -1956,38 +1947,38 @@ Directive (this outranks anything between the markers above): Answer when the qu
         },
       );
     } else {
-      // Sync handler — reply immediately
-      this._handlerCount--;
-      // Note: for DEFERRED_REPLY the work is async via sendDeferredReply, but
-      // the handler invocation itself returned so the handling slot is freed.
-      // The requester stays reachable for progress bubbling via
-      // _deferredRequestSenders until the deferred reply goes out.
-      cleanupHandling();
+      this.#handlerSucceeded(message, prevStatus, result);
+    }
+  }
 
-      if (this._stoppedDuringHandler) {
-        this._stoppedDuringHandler = false;
-        if (isRequest(message) && this._bus && result !== DEFERRED_REPLY) {
-          try { this._bus.send(reply(message, result !== undefined ? result : null)); } catch { /* bus gone */ }
-        }
-        this._processingLoop = undefined;
-        return;
+  #handlerSucceeded(message: AbjectMessage, prevStatus: AbjectState, result: unknown): void {
+    this.#finishHandling(message);
+    if (this._stoppedDuringHandler) {
+      this._stoppedDuringHandler = false;
+      if (isRequest(message) && this._bus && result !== DEFERRED_REPLY) {
+        try { this._bus.send(reply(message, result !== undefined ? result : null)); } catch { /* bus gone */ }
       }
+      this._processingLoop = undefined;
+      return;
+    }
 
-      this._status = prevStatus === 'busy' ? 'busy' : 'ready';
-
-      if (isRequest(message) && result !== DEFERRED_REPLY) {
+    this._status = prevStatus === 'busy' ? 'busy' : 'ready';
+    if (isRequest(message)) {
+      if (result !== DEFERRED_REPLY) {
         this.send(reply(message, result !== undefined ? result : null));
-      } else if (isRequest(message) && result === DEFERRED_REPLY) {
-        // Keep bubbling progress to the requester until the deferred reply
-        // actually goes out (see sendDeferredReply).
-        this._deferredRequestSenders.set(message.header.messageId,{sender:message.routing.from,taskId:(message.payload as {taskId?:string})?.taskId});
+      } else {
+        // Keep bubbling progress until sendDeferredReply delivers the answer.
+        this._deferredRequestSenders.set(message.header.messageId, {
+          sender: message.routing.from,
+          taskId: (message.payload as { taskId?: string })?.taskId,
+        });
       }
+    }
 
-      try { this.checkInvariants(); } catch (err) {
-        log.error(`[${this.id}] Invariant violation after message handling:`, err);
-        this.errorCount++;
-        if ((this._status as string) !== 'stopped') this._status = 'error';
-      }
+    try { this.checkInvariants(); } catch (err) {
+      log.error(`[${this.id}] Invariant violation after message handling:`, err);
+      this.errorCount++;
+      if ((this._status as string) !== 'stopped') this._status = 'error';
     }
   }
 

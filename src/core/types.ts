@@ -252,6 +252,8 @@ export interface ObjectSummary {
 }
 
 export interface DiscoveryQuery {
+  /** The discover message can request { id } entries instead of full registrations. */
+  idsOnly?: boolean;
   name?: string;
   interface?: InterfaceId;
   tags?: string[];

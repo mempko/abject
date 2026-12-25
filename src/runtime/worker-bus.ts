@@ -28,6 +28,8 @@ export interface PeerMessage {
 export class WorkerBus implements MessageBusLike {
   private mailboxes: Map<AbjectId, Mailbox> = new Map();
   private postToMain: PostToMainFn;
+  private removals = 0;
+  get removalVersion(): number { return this.removals; }
 
   /** Direct MessagePort channels to peer workers, keyed by worker index. */
   private peerPorts: Map<number, MessagePort> = new Map();
@@ -51,13 +53,12 @@ export class WorkerBus implements MessageBusLike {
    * reports that peer dead, each gets a WORKER_DEAD reply here, in the
    * sender's own worker; nothing else would ever answer them.
    */
-  private peerInFlight: Map<string, { message: AbjectMessage; workerIndex: number; at: number }> = new Map();
+  private peerInFlight = new Map<string, Pick<AbjectMessage, 'header' | 'routing'> & { workerIndex: number; at: number }>();
   private static readonly PEER_IN_FLIGHT_MAX = 20_000;
   /**
    * How long an unanswered peer request stays worth remembering. Past this
    * the caller's own request timeout has long since fired, so the WORKER_DEAD
-   * reply this entry exists to produce would go to nobody: holding the message
-   * any longer only holds its payload.
+   * reply this entry exists to produce would go to nobody: the tracking entry can be discarded.
    */
   private static readonly PEER_IN_FLIGHT_TTL_MS = 10 * 60 * 1000;
 
@@ -101,7 +102,7 @@ export class WorkerBus implements MessageBusLike {
     if (mailbox) {
       mailbox.close();
     }
-    this.mailboxes.delete(objectId);
+    if (this.mailboxes.delete(objectId)) this.removals++;
     resetSequence(objectId);
     this.postToMain({ type: 'bus:unregistered', objectId });
     try { this.onUnregistered?.(objectId); } catch { /* an observer must not break teardown */ }
@@ -130,7 +131,7 @@ export class WorkerBus implements MessageBusLike {
    * Remove a peer object placement record.
    */
   removePeerObject(objectId: AbjectId): void {
-    this.peerObjects.delete(objectId);
+    if (this.peerObjects.delete(objectId)) this.removals++;
   }
 
   /** Record a global-liveness fact pushed from the main thread. */
@@ -139,7 +140,7 @@ export class WorkerBus implements MessageBusLike {
   }
 
   removeGlobalObject(objectId: AbjectId): void {
-    this.globalObjects.delete(objectId);
+    if (this.globalObjects.delete(objectId)) this.removals++;
   }
 
   /**
@@ -157,8 +158,8 @@ export class WorkerBus implements MessageBusLike {
     const recipient = message.routing.to;
 
     // 1. Local delivery via mailbox
-    if (this.mailboxes.has(recipient)) {
-      const mailbox = this.mailboxes.get(recipient)!;
+    const mailbox = this.mailboxes.get(recipient);
+    if (mailbox) {
       mailbox.send(message);
       return;
     }
@@ -175,7 +176,10 @@ export class WorkerBus implements MessageBusLike {
             const oldest = this.peerInFlight.keys().next().value;
             if (oldest !== undefined) this.peerInFlight.delete(oldest);
           }
-          this.peerInFlight.set(message.header.messageId, { message, workerIndex: peerIdx, at: now });
+          // A failed peer needs a correlated error, never the request payload.
+          this.peerInFlight.set(message.header.messageId, {
+            header: message.header, routing: message.routing, workerIndex: peerIdx, at: now,
+          });
         }
         const peerMsg: PeerMessage = { type: 'peer:msg', message };
         port.postMessage(peerMsg);
@@ -211,7 +215,7 @@ export class WorkerBus implements MessageBusLike {
     // A request we sent straight to a peer can still be answered through
     // main — whenever the peer does not know where WE live, its reply takes
     // the main-thread fallback. Clearing here as well as on the direct path
-    // is what keeps peerInFlight from retaining a full message per request
+    // is what keeps peerInFlight from retaining a tracking entry per request
     // for the life of the worker.
     this.clearPeerInFlight(message);
     const recipient = message.routing.to;
@@ -269,14 +273,16 @@ export class WorkerBus implements MessageBusLike {
    */
   failPeer(workerIndex: number): void {
     this.peerPorts.delete(workerIndex);
-    for (const [id, idx] of [...this.peerObjects]) if (idx === workerIndex) this.peerObjects.delete(id);
+    for (const [id, idx] of this.peerObjects) {
+      if (idx === workerIndex) this.removePeerObject(id);
+    }
     let failed = 0;
-    for (const [id, entry] of [...this.peerInFlight]) {
+    for (const [id, entry] of this.peerInFlight) {
       if (entry.workerIndex !== workerIndex) continue;
       this.peerInFlight.delete(id);
-      const reply = createError(entry.message, 'WORKER_DEAD',
-        `Worker hosting ${entry.message.routing.to} exited before answering; the object is gone until it is rebuilt`);
-      const mailbox = this.mailboxes.get(entry.message.routing.from);
+      const reply = createError(entry, 'WORKER_DEAD',
+        `Worker hosting ${entry.routing.to} exited before answering; the object is gone until it is rebuilt`);
+      const mailbox = this.mailboxes.get(entry.routing.from);
       if (mailbox) { mailbox.send(reply); failed++; }
     }
     if (failed > 0) log.warn(`peer worker ${workerIndex} died with ${failed} of our request(s) in flight; each got a WORKER_DEAD reply`);

@@ -40,12 +40,31 @@ export interface RouteOutcome {
   report?: AbjectMessage;
 }
 
+// Index by sender, then recipient. A single negotiated connection should
+// not make every unrelated send allocate and hash a pair of joined UUIDs.
+type RouteIndex = Map<AbjectId, Map<AbjectId, ProxyRoute>>;
+
+function indexRoute(index: RouteIndex, from: AbjectId, to: AbjectId, route: ProxyRoute): void {
+  let targets = index.get(from);
+  if (!targets) {
+    targets = new Map();
+    index.set(from, targets);
+  }
+  targets.set(to, route);
+}
+
+function unindexRoute(index: RouteIndex, from: AbjectId, to: AbjectId, route: ProxyRoute): void {
+  const targets = index.get(from);
+  if (targets?.get(to) !== route) return; // a later agreement owns this pair
+  targets.delete(to);
+  if (!targets.size) index.delete(from);
+}
+
 export class ProxyRouteTable {
   private routes = new Map<string, ProxyRoute>();
-  /** `${from}->${to}` for the pairs a route redirects. */
-  private redirects = new Map<string, ProxyRoute>();
-  /** `${proxyId}->${sourceId}`: the proxy's answers, which measure health. */
-  private answers = new Map<string, ProxyRoute>();
+  private redirects: RouteIndex = new Map();
+  /** The proxy's answers to the source measure health. */
+  private answers: RouteIndex = new Map();
 
   get size(): number {
     return this.routes.size;
@@ -63,9 +82,9 @@ export class ProxyRouteTable {
       'a proxy is neither end of its own connection');
     this.remove(route.agreementId);
     this.routes.set(route.agreementId, route);
-    this.redirects.set(`${route.sourceId}->${route.targetId}`, route);
-    this.redirects.set(`${route.targetId}->${route.sourceId}`, route);
-    this.answers.set(`${route.proxyId}->${route.sourceId}`, route);
+    indexRoute(this.redirects, route.sourceId, route.targetId, route);
+    indexRoute(this.redirects, route.targetId, route.sourceId, route);
+    indexRoute(this.answers, route.proxyId, route.sourceId, route);
     this.checkInvariants();
   }
 
@@ -73,11 +92,9 @@ export class ProxyRouteTable {
     const route = this.routes.get(agreementId);
     if (!route) return;
     this.routes.delete(agreementId);
-    for (const key of [`${route.sourceId}->${route.targetId}`, `${route.targetId}->${route.sourceId}`]) {
-      if (this.redirects.get(key) === route) this.redirects.delete(key);
-    }
-    const answerKey = `${route.proxyId}->${route.sourceId}`;
-    if (this.answers.get(answerKey) === route) this.answers.delete(answerKey);
+    unindexRoute(this.redirects, route.sourceId, route.targetId, route);
+    unindexRoute(this.redirects, route.targetId, route.sourceId, route);
+    unindexRoute(this.answers, route.proxyId, route.sourceId, route);
     this.checkInvariants();
   }
 
@@ -87,18 +104,18 @@ export class ProxyRouteTable {
    */
   apply(message: AbjectMessage): RouteOutcome {
     if (this.routes.size === 0) return { message };
-    const pair = `${message.routing.from}->${message.routing.to}`;
+    const { from, to } = message.routing;
     const type = message.header.type;
 
     if (type === 'request' || type === 'event') {
-      const route = this.redirects.get(pair);
+      const route = this.redirects.get(from)?.get(to);
       if (route) {
         return { message: { ...message, routing: { ...message.routing, to: route.proxyId } } };
       }
       return { message };
     }
 
-    const route = this.answers.get(pair);
+    const route = this.answers.get(from)?.get(to);
     if (!route?.healthMonitorId) return { message };
     const report = type === 'error'
       ? event(route.proxyId, route.healthMonitorId, 'recordError',
@@ -109,6 +126,6 @@ export class ProxyRouteTable {
 
   private checkInvariants(): void {
     invariant(this.answers.size <= this.routes.size, 'every answer key belongs to a route');
-    invariant(this.redirects.size <= this.routes.size * 2, 'a route redirects at most two pairs');
+    invariant(this.redirects.size <= this.routes.size * 2, 'a route redirects at most two senders');
   }
 }
