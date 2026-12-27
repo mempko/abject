@@ -316,6 +316,9 @@ Run with `pnpm test`.
   the port.
 - **`peer-transport.session.test.ts`**: session epochs, lease renewal and
   expiry, stale-epoch traffic, stale SDP answers.
+- **`peer-transport.video.test.ts`**: dedicated video DataChannel
+  (`PeerTransport.sendVideo`) between two real in-process `node-datachannel`
+  connections, with `cleanup()` in `after()` so Node exits cleanly.
 - **`peer-router.route-trust.test.ts`**, **`peer-router.p2p2.test.ts`**,
   **`peer-router.native-routing.test.ts`**, **`peer-router.diff-version.test.ts`**,
   **`peer-router.reconnect-full.test.ts`**: the route protocol surface,
@@ -338,7 +341,9 @@ Run with `pnpm test`.
 - **Node needs the WebRTC polyfill.** `PeerTransport` uses the global
   `RTCPeerConnection`; the P2P worker (or `server/boot.ts` when dedicated
   workers are off) installs `node-datachannel/polyfill` first. SDP rollback is
-  not supported by that polyfill, hence `resetForGlare()`.
+  not supported by that polyfill, hence `resetForGlare()`. Any Node process or
+  test creating real connections must call `cleanup()` from `node-datachannel`
+  before exit so native `libdatachannel` threads do not hang shutdown.
 - **A signaling client that stops retrying is silent.** Before the timeout
   path continued the retry chain, one timed-out reconnect (a network blip)
   left RemoteUIAccess unregistered for good, and phones could no longer reach

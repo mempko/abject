@@ -2,9 +2,10 @@
  * Video's own DataChannel (PeerTransport.sendVideo), between two real
  * connections in this process.
  */
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
+import { cleanup as cleanupDataChannel } from 'node-datachannel';
 import { RTCPeerConnection, RTCIceCandidate, RTCSessionDescription } from 'node-datachannel/polyfill';
 
 import { PeerTransport } from './peer-transport.js';
@@ -13,6 +14,12 @@ import { derivePeerIdFromJwk, exportKeyToJwk } from '../core/identity.js';
 
 // What the P2P worker does (workers/p2p-worker-runtime.ts).
 Object.assign(globalThis, { RTCPeerConnection, RTCIceCandidate, RTCSessionDescription });
+
+// Join native libdatachannel RTC threads after the suite completes so Node
+// exits cleanly (see workers/p2p-worker-runtime.ts).
+after(() => {
+  cleanupDataChannel();
+});
 
 async function identity() {
   const sign = await webcrypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
