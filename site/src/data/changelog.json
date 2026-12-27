@@ -1,5 +1,19 @@
 [
   {
+    "version": "0.16.27",
+    "date": "2026-12-27",
+    "title": "Lighter Messaging, Sturdier Terminal",
+    "summary": "This release reduces the work Abject does to pass messages between objects and send interface updates to your screen. It also fixes a terminal problem: the emulator now recovers if resizing a window causes it to crash.",
+    "highlights": [
+      "Leaner messaging between objects: message delivery, mailboxes, and communication with worker threads have all been optimized",
+      "Optimized object discovery: looking up objects in the registry takes less work",
+      "Lighter interface updates: the code that carries the desktop to your screen now allocates less memory"
+    ],
+    "fixes": [
+      "The terminal now recovers when a resize crashes its emulator"
+    ]
+  },
+  {
     "version": "0.16.26",
     "date": "2026-12-25",
     "title": "A steadier build for the headless edition",
