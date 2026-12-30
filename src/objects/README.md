@@ -114,6 +114,8 @@ object id.
 An agent is an Abject that registers with its workspace's AgentAbject
 (`registerAgent`) and answers `agentObserve` and `agentAct`. AgentAbject runs
 the observe-think-act loop, the LLM conversation and a task queue per agent.
+Each running task has its own FIFO queue for `submit_job`, so one slow tool
+call leaves the agent's other running tasks free to proceed.
 Chat, ScrumMaster, ObjectCreator, ObjectAgent, WebAgent, SkillAgent,
 ExternalCreator, AgentCreator and TaskReviewer all register this way.
 

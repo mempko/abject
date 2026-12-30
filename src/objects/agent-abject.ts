@@ -4066,9 +4066,9 @@ The registered object must implement these handlers to participate in the agent 
                               payloadIds: [...new Set([...entry.payloads.map(pl => pl.id), ...Object.keys(entry.archivedPayloads ?? {})])],
                             } }
                           : {}),
-                        // Dedicated queue per agent: pipeline jobs never
-                        // interleave with the OTA loop's own phase jobs.
-                        queue: `pipeline-${entry.agentId.slice(0, 8)}`,
+                        // Preserve order within a task without blocking the
+                        // agent's other tasks behind one slow tool call.
+                        queue: `pipeline-${entry.agentId.slice(0, 8)}:${task.id}`,
                         // The job stops when this request would: after the
                         // same stretch with no progress.
                         timeoutMs: AgentAbject.SUBMIT_JOB_TIMEOUT_MS,

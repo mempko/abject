@@ -404,6 +404,44 @@ test('stopping an MCP bridge mid-ask releases the job and its FIFO queue', { tim
   } finally { await f.stop(); }
 });
 
+test('a second task on the same agent can finish while the first pipeline waits on a tool', { timeout: 10000 }, async () => {
+  const f = await fixture();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  // Bound the wait even if both jobs regress to sharing a FIFO queue.
+  const timeout = setTimeout(release, 2000);
+  try {
+    const runtime: any = await f.add(new Runtime()), caller = await f.add(new Endpoint('Worker'));
+    await f.add(new JobManager());
+    let started!: () => void, finish!: () => void;
+    const waiting = new Promise<void>(resolve => { started = resolve; });
+    const finished = new Promise<void>(resolve => { finish = resolve; });
+    const completed: string[] = [];
+    caller.on('hold', async () => { started(); await gate; return 1; });
+    caller.on('taskResult', msg => {
+      const { ticketId, success } = msg.payload as { ticketId: string; success: boolean };
+      completed.push(success ? ticketId : 'failed');
+      release();
+      if (completed.length === 2) finish();
+    });
+    runtime.think = async ({ state }: { state: { id: string; step: number } }) => {
+      if (state.step) return { action: 'done', result: 'finished' };
+      const code = state.id === 'pipeline-one' ? `return await call('${caller.id}', 'hold', {})` : 'return 2';
+      return { action: 'submit_job', code, expect: 'one result' };
+    };
+    await caller.call(runtime.id, 'registerAgent', { name: 'Worker', config: { directExecution: true, skipFirstObservation: true } });
+    await caller.call(runtime.id, 'startTask', { taskId: 'pipeline-one', task: 'Wait for the tool' });
+    await waiting;
+    await caller.call(runtime.id, 'startTask', { taskId: 'pipeline-two', task: 'Run independently' });
+    await finished;
+    assert.deepEqual(completed, ['pipeline-two', 'pipeline-one']);
+  } finally {
+    clearTimeout(timeout);
+    release();
+    await f.stop();
+  }
+});
+
 test('cancelled pipelines retain their pre-action prediction with an unknown outcome', async () => {
   const f = await fixture();
   try {
