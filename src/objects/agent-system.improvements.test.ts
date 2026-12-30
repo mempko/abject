@@ -12,6 +12,8 @@ import { HostFileSystem } from './capabilities/host-filesystem.js';
 import { ExternalCreator } from './external-creator.js';
 import { ExternalProjectRegistry } from './external-project-registry.js';
 import { AgentAbject } from './agent-abject.js';
+import { JobManager } from './job-manager.js';
+import { MCPBridge } from './mcp-bridge.js';
 import { GoalManager } from './goal-manager.js';
 import { TaskReviewer } from './task-reviewer.js';
 import { nativeKnowledgeBase } from './agent-system.native-knowledge.js';
@@ -372,6 +374,34 @@ test('same-task simultaneous verification requests share execution, while anothe
   const inherited = { taskId: 'c', project: { verifyCommand: 'verify' }, filesModified: new Set(), mutationsSinceVerify: 0, baseline: { verify: results[0] } };
   assert.equal((await creator.opVerify(inherited, {})).data.reused, false);
   assert.equal(executions, 3, 'a different task cannot reuse the predecessor verification as its own');
+});
+
+test('stopping an MCP bridge mid-ask releases the job and its FIFO queue', { timeout: 10000 }, async () => {
+  class OfflineBridge extends MCPBridge { protected override async onInit(): Promise<void> {} }
+  const f = await fixture();
+  try {
+    const caller = await f.add(new Endpoint('Worker')), jobs = await f.add(new JobManager());
+    const llm = await f.add(new Endpoint('LLM'));
+    const bridge = await f.add(new OfflineBridge({ serverName: 'fixture', command: 'unused' }));
+    let started!: () => void, finish!: () => void;
+    const thinking = new Promise<void>(resolve => { started = resolve; });
+    const answer = new Promise<void>(resolve => { finish = resolve; });
+    llm.on('complete', async () => { started(); await answer; return { content: 'late answer' }; });
+
+    const submit = (code: string) => caller.call(jobs.id, 'submitJob', {
+      queue: 'inspection', description: 'inspect bridge', code, timeoutMs: 2000,
+    });
+    const first = submit(`try { return await ask('${bridge.id}', 'Which tools are available?'); }
+      catch (e) { return e.message; }`);
+    await thinking;
+    const next = submit('return 42');
+    await bridge.stop();
+    finish();
+    const [interrupted, following] = await Promise.all([first, next]);
+    assert.equal(interrupted.status, 'completed', interrupted.error);
+    assert.match(interrupted.result, /RECIPIENT_STOPPED.*MCPBridge-fixture.*ask/);
+    assert.equal(following.result, 42);
+  } finally { await f.stop(); }
 });
 
 test('cancelled pipelines retain their pre-action prediction with an unknown outcome', async () => {

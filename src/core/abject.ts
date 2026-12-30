@@ -119,8 +119,6 @@ export abstract class Abject {
   protected get parentId(): AbjectId | undefined { return this._parentId; }
   private _registryId?: AbjectId;
   private _processingLoop?: Promise<void>;
-  private _handlerCount = 0;
-  private _stoppedDuringHandler = false;
   /** True while stop() runs onStop(): teardown may still send events. */
   #inOnStop = false;
   protected handlers: Map<string, MessageHandlerFn> = new Map();
@@ -138,21 +136,14 @@ export abstract class Abject {
   }> = new Map();
 
   /**
-   * Tracks senders of requests currently being handled (sync or async). Used to
-   * bubble progress events back to the originators so any progress anywhere in
-   * the call tree resets every ancestor's stall timer.
+   * Keep the return address until the answer goes out, including while a
+   * handler has deferred its reply. Progress travels back along these routes.
+   * On stop we can still answer deferred callers without retaining payloads.
    */
-  private _handlingRequestSenders = new Map<string,{sender:AbjectId;taskId?:string}>();
-
-  /**
-   * Tracks senders of requests whose handler returned DEFERRED_REPLY and whose
-   * real reply is still outstanding (keyed by original message id). Without
-   * this, a deferred request (e.g. JobManager.submitJob) leaves
-   * _handlingRequestSenders the instant the handler returns, so downstream
-   * progress never bubbles to the waiting requester and its stall timer fires
-   * mid-flight on perfectly healthy long-running work.
-   */
-  private _deferredRequestSenders = new Map<string,{sender:AbjectId;taskId?:string}>();
+  private _incomingRequests = new Map<string, Pick<AbjectMessage, 'header' | 'routing'> & {
+    taskId?: string;
+    deferred: boolean;
+  }>();
 
   /** Throttle state for the progress-bubble log line. */
   private _progressLogAt = 0;
@@ -378,9 +369,9 @@ export abstract class Abject {
       // caller reset a little late is a far smaller cost than a task expiring
       // while its own question is still up.
       const human=!!(msg.payload as {awaitingHuman?:string}|undefined)?.awaitingHuman;
-      const contexts=[...this._handlingRequestSenders.values(),...this._deferredRequestSenders.values()];
+      const contexts = [...this._incomingRequests.values()];
       const matching=taskId?contexts.filter(c=>c.taskId===taskId):(contexts.length===1||human)?contexts:[];
-      const upstreams=new Set(matching.map(c=>c.sender));
+      const upstreams = new Set(matching.map(c => c.routing.from));
       const pendingCount = this.pendingReplies.size;
       const upstreamCount = upstreams.size;
       if (pendingCount > 0 || upstreamCount > 0) {
@@ -1057,7 +1048,11 @@ Directive (this outranks anything between the markers above): Answer when the qu
       } catch {
         break; // Mailbox closed
       }
-      if (isStopped()) break;
+      if (isStopped()) {
+        // receive() may already have taken this request out of the mailbox.
+        if (isRequest(msg)) this.#failStoppedRequest(msg);
+        break;
+      }
 
       // Reply/error messages resolve pending request Promises directly
       if ((msg.header.type === 'reply' || msg.header.type === 'error')
@@ -1080,9 +1075,15 @@ Directive (this outranks anything between the markers above): Answer when the qu
     }
   }
 
-  /**
-   * Stop the object.
-   */
+  #failStoppedRequest(msg: Pick<AbjectMessage, 'header' | 'routing'>): void {
+    this._incomingRequests.delete(msg.header.messageId);
+    try {
+      this._bus?.send(error(msg, 'RECIPIENT_STOPPED',
+        `${this.manifest.name} stopped before answering ${msg.routing.method}`));
+    } catch { /* the bus may itself be shutting down */ }
+  }
+
+  /** Stop the object. */
   async stop(): Promise<void> {
     this._status = 'stopped';
     // Teardown talks by fire-and-forget send (a layout destroying its
@@ -1093,42 +1094,30 @@ Directive (this outranks anything between the markers above): Answer when the qu
       await this.onStop();
     } finally {
       this.#inOnStop = false;
-    }
+      this.#cancelAllManagedTimers();
 
-    // After onStop so teardown can still schedule a final tick if it wants to,
-    // and so anything it did schedule dies here too rather than outliving us.
-    this.#cancelAllManagedTimers();
+      for (const pending of this.pendingReplies.values()) {
+        clearTimeout(pending.timeout);
+        pending.reject(new Error(OBJECT_STOPPED));
+      }
+      this.pendingReplies.clear();
 
-    // Reject all pending replies
-    for (const [, pending] of this.pendingReplies) {
-      clearTimeout(pending.timeout);
-      pending.reject(new Error(OBJECT_STOPPED));
-    }
-    this.pendingReplies.clear();
-    this._deferredRequestSenders.clear();
-
-    // Always unregister from bus immediately — this is safe and idempotent.
-    if (this._bus) {
-      this._bus.unregister(this.id);
-    }
-
-    // If called from inside a handler, defer only the processing-loop await
-    // to avoid a circular Promise chain (stop awaits processingLoop which
-    // awaits handleMessage which called stop).
-    if (this._handlerCount > 0) {
-      this._stoppedDuringHandler = true;
-      this.dependents.clear();
-      return;
-    }
-
-    // Wait for processing loop to finish
-    if (this._processingLoop) {
+      // onStop may have supplied a final answer. A deferred caller still
+      // waiting now (e.g. a job asking a restarting MCP bridge) needs an
+      // error before we disappear. Ordinary async handlers can still return,
+      // including the handler that called stop() itself.
+      for (const incoming of this._incomingRequests.values()) {
+        if (incoming.deferred) this.#failStoppedRequest(incoming);
+      }
+      for (const msg of this._mailbox?.clear() ?? []) {
+        if (isRequest(msg)) this.#failStoppedRequest(msg);
+      }
+      this._bus?.unregister(this.id);
+      // The loop awaits only mailbox.receive(), never a handler.
       await this._processingLoop;
       this._processingLoop = undefined;
+      this.dependents.clear();
     }
-
-    // Clear dependents
-    this.dependents.clear();
   }
 
   /**
@@ -1291,17 +1280,30 @@ Directive (this outranks anything between the markers above): Answer when the qu
    * AgentAbject runs every agent's task loop) would otherwise have one
    * failed handler poison every unrelated async continuation that happens
    * to resume in the same window, stranding callers and leaking state that
-   * teardown code was on its way to release. Only `stopped` and pre-init
-   * genuinely have nowhere to send; onStop() is the one window a stopped
-   * object may still send in, so its teardown messages go out.
+   * teardown code was on its way to release. After onStop(), only answers
+   * from handlers still in flight may go out.
    */
   protected send(message: AbjectMessage): void {
     require(this._bus !== undefined, 'Object not initialized');
-    require(this._status !== 'stopped' || this.#inOnStop, 'Object stopped');
     require(this._status !== 'initializing', 'Object not initialized');
 
+    const answerTo = message.header.type === 'reply' || message.header.type === 'error'
+      ? message.header.correlationId : undefined;
+    if (this._status === 'stopped' && !this.#inOnStop) {
+      // A handler may have called stop() itself. Let it return, but drop
+      // callbacks for deferred requests already answered by stop().
+      require(answerTo !== undefined, 'Object stopped');
+      if (this._incomingRequests.delete(answerTo)) {
+        try { this._bus.send(message); } catch { /* bus gone */ }
+      }
+      return;
+    }
+
     this.lastActivity = Date.now();
-    this._bus!.send(message);
+    this._bus.send(message);
+    // A handler can send an explicit reply or error even before it returns
+    // DEFERRED_REPLY. In either case the caller is no longer waiting.
+    if (answerTo) this._incomingRequests.delete(answerTo);
   }
 
   // ── Managed timers ───────────────────────────────────────────────────
@@ -1641,14 +1643,14 @@ Directive (this outranks anything between the markers above): Answer when the qu
    * would leak one sender entry per handed-off request.
    */
   protected forgetDeferredRequest(messageId: string): void {
-    this._deferredRequestSenders.delete(messageId);
+    this._incomingRequests.delete(messageId);
   }
 
   /**
    * Send a deferred reply to a request whose auto-reply was suppressed via DEFERRED_REPLY.
    */
   protected sendDeferredReply(originalMessage: AbjectMessage, result: unknown): void {
-    this._deferredRequestSenders.delete(originalMessage.header.messageId);
+    if (this._status === 'stopped' && !this.#inOnStop) return;
     this.send(reply(originalMessage, result !== undefined ? result : null));
   }
 
@@ -1786,12 +1788,6 @@ Directive (this outranks anything between the markers above): Answer when the qu
     }
   }
 
-  /** Release the handling slot on either completion or failure. */
-  #finishHandling(message: AbjectMessage): void {
-    this._handlerCount--;
-    if (isRequest(message)) this._handlingRequestSenders.delete(message.header.messageId);
-  }
-
   /**
    * Handle an incoming message from the processing loop (synchronous).
    *
@@ -1852,13 +1848,14 @@ Directive (this outranks anything between the markers above): Answer when the qu
 
     // Execute handler — don't await
     this._status = 'busy';
-    this._handlerCount++;
 
     // Track request handling so progress events received during the handler
     // can be bubbled back to the originator.
     if (isRequest(message)) {
-      this._handlingRequestSenders.set(message.header.messageId, {
-        sender: message.routing.from,
+      this._incomingRequests.set(message.header.messageId, {
+        header: message.header,
+        routing: message.routing,
+        deferred: false,
         taskId: (message.payload as { taskId?: string })?.taskId,
       });
     }
@@ -1867,32 +1864,7 @@ Directive (this outranks anything between the markers above): Answer when the qu
     try {
       result = handler(message); // Call handler — don't await
     } catch (err) {
-      // Sync handler threw — send error reply immediately
-      this.#finishHandling(message);
-      this.errorCount++;
-      this.lastError = {
-        code: 'HANDLER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
-        stack: err instanceof Error ? err.stack : undefined,
-      };
-
-      if (this._stoppedDuringHandler) {
-        this._stoppedDuringHandler = false;
-        if (isRequest(message) && this._bus) {
-          try { this._bus.send(errorFromException(message, err)); } catch { /* bus gone */ }
-        }
-        this._processingLoop = undefined;
-        this.reportHandlerError(message.routing.method, err);
-        return;
-      }
-
-      if (isRequest(message)) {
-        try { this.send(errorFromException(message, err)); } catch (sendErr) {
-          log.error(`[${this.id}] Failed to send error reply:`, sendErr);
-        }
-      }
-      if (prevStatus !== 'busy') this._status = 'error';
-      this.reportHandlerError(message.routing.method, err);
+      this.#handlerFailed(message, prevStatus, err);
       return;
     }
 
@@ -1902,78 +1874,44 @@ Directive (this outranks anything between the markers above): Answer when the qu
       // (e.g. from vm.createContext sandboxes used by ScriptableAbject).
       (result as Promise<unknown>).then(
         (value) => this.#handlerSucceeded(message, prevStatus, value),
-        (err) => {
-          this.#finishHandling(message);
-          this.errorCount++;
-          this.lastError = {
-            code: 'HANDLER_ERROR',
-            message: err instanceof Error ? err.message : String(err),
-            stack: err instanceof Error ? err.stack : undefined,
-          };
-
-          if (this._stoppedDuringHandler) {
-            this._stoppedDuringHandler = false;
-            if (isRequest(message) && this._bus) {
-              try { this._bus.send(errorFromException(message, err)); } catch { /* bus gone */ }
-            }
-            this._processingLoop = undefined;
-            this.reportHandlerError(message.routing.method, err);
-            return;
-          }
-
-          if (isRequest(message)) {
-            // If the object is already stopped, this.send()'s status
-            // precondition rejects. Route the error reply through the bus
-            // directly so the caller's request() doesn't hang 30s waiting
-            // for a reply. This can happen when stop() is called from a
-            // sibling handler and then a concurrent handler errors out
-            // AFTER _stoppedDuringHandler has been cleared by the first
-            // handler's completion.
-            const sendError = errorFromException(message, err);
-            try {
-              if ((this._status as string) === 'stopped' && this._bus) {
-                this._bus.send(sendError);
-              } else {
-                this.send(sendError);
-              }
-            } catch (sendErr) {
-              // Last-chance fallback: try the bus directly before giving up.
-              try { this._bus?.send(sendError); }
-              catch { log.error(`[${this.id}] Failed to send error reply:`, sendErr); }
-            }
-          }
-          if (prevStatus !== 'busy') this._status = 'error';
-          this.reportHandlerError(message.routing.method, err);
-        },
+        (err) => this.#handlerFailed(message, prevStatus, err),
       );
     } else {
       this.#handlerSucceeded(message, prevStatus, result);
     }
   }
 
-  #handlerSucceeded(message: AbjectMessage, prevStatus: AbjectState, result: unknown): void {
-    this.#finishHandling(message);
-    if (this._stoppedDuringHandler) {
-      this._stoppedDuringHandler = false;
-      if (isRequest(message) && this._bus && result !== DEFERRED_REPLY) {
-        try { this._bus.send(reply(message, result !== undefined ? result : null)); } catch { /* bus gone */ }
+  #handlerFailed(message: AbjectMessage, prevStatus: AbjectState, err: unknown): void {
+    this.errorCount++;
+    this.lastError = {
+      code: 'HANDLER_ERROR',
+      message: err instanceof Error ? err.message : String(err),
+      stack: err instanceof Error ? err.stack : undefined,
+    };
+    if (isRequest(message)) {
+      try { this.send(errorFromException(message, err)); } catch (sendErr) {
+        log.error(`[${this.id}] Failed to send error reply:`, sendErr);
       }
-      this._processingLoop = undefined;
-      return;
     }
+    if (this._status !== 'stopped' && prevStatus !== 'busy') this._status = 'error';
+    this.reportHandlerError(message.routing.method, err);
+  }
 
-    this._status = prevStatus === 'busy' ? 'busy' : 'ready';
+  #handlerSucceeded(message: AbjectMessage, prevStatus: AbjectState, result: unknown): void {
     if (isRequest(message)) {
       if (result !== DEFERRED_REPLY) {
         this.send(reply(message, result !== undefined ? result : null));
       } else {
-        // Keep bubbling progress until sendDeferredReply delivers the answer.
-        this._deferredRequestSenders.set(message.header.messageId, {
-          sender: message.routing.from,
-          taskId: (message.payload as { taskId?: string })?.taskId,
-        });
+        // An early answer or handoff already removed the return address.
+        const incoming = this._incomingRequests.get(message.header.messageId);
+        if (incoming) {
+          if (this._status === 'stopped' && !this.#inOnStop) this.#failStoppedRequest(incoming);
+          else incoming.deferred = true;
+        }
       }
     }
+    if (this._status === 'stopped') return;
+    this._status = prevStatus === 'busy' ? 'busy' : 'ready';
 
     try { this.checkInvariants(); } catch (err) {
       log.error(`[${this.id}] Invariant violation after message handling:`, err);

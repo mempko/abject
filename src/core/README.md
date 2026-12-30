@@ -70,8 +70,11 @@ to another object's entry only from built-in senders.
 installs the built-in handlers, starts the processing loop, awaits `onInit()`,
 runs `checkInvariants()`, and sends `childReady` to the parent. `stop()` sets
 the status to `stopped`, awaits `onStop()`, cancels managed timers, rejects
-pending requests and unregisters from the bus. Inside `onStop()` `send()`
-still works; `request()` rejects at once. States: `initializing`, `ready`,
+outgoing requests and unregisters from the bus. Inside `onStop()`, `send()`
+still works and `request()` rejects at once. Queued requests and deferred
+requests left unanswered by `onStop()` receive a `RECIPIENT_STOPPED` error.
+An async handler already running can still return its result.
+States: `initializing`, `ready`,
 `busy`, `error`, `stopped`. `error` is a sticky health flag, not a gate: an
 object in `error` keeps sending, and the next successful handler clears it.
 

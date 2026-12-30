@@ -350,8 +350,7 @@ When asked about a task, describe which objects you would message and what you w
 
     // Override progress handler: reset ticket timeouts and forward to GoalManager
     // so Chat's timeout resets during long operations (e.g. ObjectCreator.modify).
-    // The base Abject handler only bubbles to _handlingRequestSenders which dies
-    // at JobManager (no upstream during job execution).
+    // The goal and its ticket can outlive the request that started the task.
     this.on('progress', (msg: AbjectMessage) => {
       this.resetPendingTicketTimeouts((msg.payload as { taskId?: string } | undefined)?.taskId);
       // A runtime keep-alive only feeds the watchdog; the goal's progress

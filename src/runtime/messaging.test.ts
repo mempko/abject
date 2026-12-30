@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { SimpleAbject } from '../core/abject.js';
-import { event, reply, request } from '../core/message.js';
+import { DEFERRED_REPLY, SimpleAbject } from '../core/abject.js';
+import { error, event, reply, request } from '../core/message.js';
 import type { AbjectMessage } from '../core/types.js';
 import { Mailbox } from './mailbox.js';
 import { MessageBus } from './message-bus.js';
@@ -42,6 +42,86 @@ class Caller extends SimpleAbject {
   constructor() { super('Caller', '', {}); }
   call(message: AbjectMessage, timeoutMs?: number) { return this.request(message, timeoutMs); }
 }
+
+test('stop answers only outstanding deferred requests and respects final replies and handoffs', async () => {
+  class Service extends SimpleAbject {
+    pending!: AbjectMessage;
+    final!: AbjectMessage;
+    constructor() {
+      super('Service', '', {});
+      this.on('wait', msg => { this.pending = msg; return DEFERRED_REPLY; });
+      this.on('final', msg => { this.final = msg; return DEFERRED_REPLY; });
+      this.on('handoff', msg => { this.forgetDeferredRequest(msg.header.messageId); return DEFERRED_REPLY; });
+      this.on('reject', msg => {
+        this.send(error(msg, 'REFUSED', 'already answered'));
+        return DEFERRED_REPLY;
+      });
+    }
+    protected override async onStop() { this.sendDeferredReply(this.final, 'final answer'); }
+    finishLate() {
+      this.sendDeferredReply(this.pending, 'late answer');
+      this.send(error(this.pending, 'FAILED', 'late error'));
+    }
+  }
+  const bus = new MessageBus(), service = new Service();
+  const inbox = bus.register('caller');
+  await service.init(bus);
+  const send = (method: string) => {
+    const msg = request('caller', service.id, method, {});
+    bus.send(msg);
+    return msg.header.messageId;
+  };
+  const waiting = send('wait'), final = send('final');
+  send('handoff');
+  const refused = send('reject');
+  assert.equal((await inbox.receive()).header.correlationId, refused);
+  await service.stop();
+  service.finishLate();
+  const replies = inbox.drain();
+  assert.deepEqual(replies.map(m => m.header.correlationId), [final, waiting]);
+  assert.equal(replies[0].payload, 'final answer');
+  assert.equal((replies[1].payload as { code: string }).code, 'RECIPIENT_STOPPED');
+  bus.stop();
+});
+
+test('stop rejects both a request in transit to the loop and the mailbox backlog even if teardown fails', async () => {
+  class Service extends SimpleAbject {
+    protected override async onStop() { throw new Error('teardown failed'); }
+  }
+  const bus = new MessageBus(), service = new Service('Service', '', {});
+  const inbox = bus.register('caller');
+  await service.init(bus);
+  const calls = [request('caller', service.id, 'ping', {}), request('caller', service.id, 'ping', {})];
+  for (const call of calls) bus.send(call);
+  await assert.rejects(service.stop(), /teardown failed/);
+  assert.equal(bus.isRegistered(service.id), false);
+  const replies = inbox.drain();
+  assert.deepEqual(replies.map(m => m.header.correlationId).sort(), calls.map(m => m.header.messageId).sort());
+  for (const msg of replies) assert.equal((msg.payload as { code: string }).code, 'RECIPIENT_STOPPED');
+  bus.stop();
+});
+
+test('concurrent handlers finishing after a self-stop cannot revive the service or strand a late deferral', async () => {
+  const bus = new MessageBus(), caller = new Caller();
+  let release!: () => void;
+  const stopped = new Promise<void>(resolve => { release = resolve; });
+  const service = new SimpleAbject('Service', '', {
+    slow: async () => { await stopped; return 'complete'; },
+    defer: async () => { await stopped; return DEFERRED_REPLY; },
+    close: async () => { await service.stop(); return 'closed'; },
+  });
+  await caller.init(bus);
+  await service.init(bus);
+  const call = (method: string) => caller.call(request(caller.id, service.id, method, {}), 1000);
+  const slow = call('slow'), deferred = assert.rejects(call('defer'), { code: 'RECIPIENT_STOPPED' });
+  assert.equal(await call('close'), 'closed');
+  release();
+  assert.equal(await slow, 'complete');
+  await deferred;
+  assert.equal(service.status.state, 'stopped');
+  await caller.stop();
+  bus.stop();
+});
 
 test('progress refreshes only the matching pending request and preserves timeout diagnostics', async () => {
   // Node's mock timer refresh() is a no-op. Use the real clock and wait

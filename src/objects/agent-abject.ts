@@ -2952,8 +2952,8 @@ The registered object must implement these handlers to participate in the agent 
         }));
         // Also notify the registered agent (callerId) so its inactivity
         // timer resets during long LLM calls. The self-directed progress
-        // above only bubbles via _handlingRequestSenders (JobManager), which
-        // doesn't reach the agent that started the task.
+        // above bubbles to JobManager, which doesn't reach the agent
+        // that started the task.
         this.keepCallerAlive(entry, 'streaming', 'LLM thinking...');
       }
     });
