@@ -34,6 +34,7 @@ import * as os from 'os';
 import { AbjectId, AbjectMessage, InterfaceId } from '../core/types.js';
 import { Abject } from '../core/abject.js';
 import { request, event } from '../core/message.js';
+import { isInside } from '../core/path-scope.js';
 import { require as precondition, requireNonEmpty, invariant } from '../core/contracts.js';
 import { Log } from '../core/timed-log.js';
 import {
@@ -316,6 +317,15 @@ export class ExternalProjectRegistry extends Abject {
               returns: { kind: 'object' },
             },
             {
+              name: 'isUnregisteredCheckout',
+              description: 'PermissionBroker only. Verify a local checkout and that the requested path has no registered project policy.',
+              parameters: [
+                { name: 'root', type: { kind: 'primitive', primitive: 'string' }, description: 'Absolute checkout root' },
+                { name: 'target', type: { kind: 'primitive', primitive: 'string' }, description: 'Physical path to inspect' },
+              ],
+              returns: { kind: 'primitive', primitive: 'boolean' },
+            },
+            {
               name: 'setTrusted',
               description:
                 'Trust or untrust a project. A trusted project may have its CLAUDE.md / AGENTS.md ' +
@@ -585,6 +595,18 @@ Every task in the project reads it. Removing a project, or moving its root, remo
     this.on('resolveProject', async (msg: AbjectMessage) => {
       const { nameOrPath } = msg.payload as { nameOrPath: string };
       return await this.resolve(nameOrPath);
+    });
+
+    // A stale handle elsewhere must neither lend its trust to a new checkout
+    // nor hide that checkout. Never register, move or grant a project here.
+    this.on('isUnregisteredCheckout', async (msg: AbjectMessage) => {
+      if (!(await this.isBuiltInCaller(msg.routing.from, ['PermissionBroker']))) return false;
+      const { root, target } = msg.payload as { root: string; target: string };
+      if (!path.isAbsolute(root) || path.dirname(root) === path.parse(root).root || root === os.homedir()
+        || !isInside(root, target) || await this.resolve(target)) return false;
+      try {
+        return await fs.realpath(root) === root && await this.detectVcs(root) === 'git';
+      } catch { return false; }
     });
 
     this.on('setTrusted', async (msg: AbjectMessage) => {

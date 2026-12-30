@@ -833,6 +833,7 @@ export class HostFileSystem extends Abject {
       const response = await this.request<{ decision: string; receipt?: PermissionReceipt }>(
         request(this.id, this.permissionsAuthorityId, 'requestPermission', {
           type: 'directory', resource: resolved, requestedResource: requested, operation,
+          filesystemMethod: ctx?.method,
           callerId: ctx?.callerId ?? this.id, taskId: ctx?.taskId, preapproved,
           grantId: (ctx as { grantId?: string } | undefined)?.grantId,
           description: `Filesystem ${operation}: ${resolved}`,

@@ -1203,7 +1203,7 @@ export class ChatWindow extends Abject {
   // What the person does
   // ═══════════════════════════════════════════════════════════════════
 
-  private async sendToChat(payload: { message: string; images?: ChatImage[] }): Promise<boolean> {
+  private async sendToChat(payload: { message: string; images?: ChatImage[]; typed?: boolean }): Promise<boolean> {
     try {
       const accepted = await this.request<boolean>(request(this.id, this.chatId, 'sendMessage', payload), 60_000);
       if (!accepted) this.playEffect('shake');
@@ -1342,7 +1342,9 @@ export class ChatWindow extends Abject {
     await this.request(request(this.id, this.textInputId, 'update', { text: '' }));
     const images = this.pendingImages;
     this.pendingImages = [];
-    await this.sendToChat({ message: cleanText, ...(images.length > 0 ? { images } : {}) });
+    // Cards, suggested answers and starter prompts also use sendToChat. Only
+    // the composer supplies a person's own instructions for project access.
+    await this.sendToChat({ message: cleanText, typed: true, ...(images.length > 0 ? { images } : {}) });
   }
 
   /** Remove block image markdown lines (`![alt](url)`), leaving the typed text. */

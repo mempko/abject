@@ -358,6 +358,7 @@ export class PermissionBroker extends Abject {
               { name: 'mode', type: { kind: 'object', properties: {} }, description: 'Preset name or {reach, beyond, readOnly}; default the parent effective mode', optional: true },
               { name: 'taskId', type: { kind: 'primitive', primitive: 'string' }, description: 'Bind the grant to one task', optional: true },
               { name: 'inherit', type: { kind: 'primitive', primitive: 'boolean' }, description: 'With no mode: follow the parent effective mode live (a goal or task grant)', optional: true },
+              { name: 'inspectionRoots', type: { kind: 'array', elementType: { kind: 'primitive', primitive: 'string' } }, description: 'Chat only. Local checkouts the person explicitly requested to inspect for this work.', optional: true },
               { name: 'conversationId', type: { kind: 'primitive', primitive: 'string' }, description: 'Chat grants: re-bound to the respawned chat by this key', optional: true },
             ], returns: { kind: 'object', properties: {} } },
             { name: 'setMode', description: 'Holder only: change the mode of its grant, up to its ceiling. Task grants may only lower.', parameters: [
@@ -495,6 +496,9 @@ export class PermissionBroker extends Abject {
 
   /** Permission-mode grants (docs/design/permission-modes.html). Only this broker mints or looks them up. */
   private modeGrants = new GrantStore();
+  // Live only. Neither a saved transcript nor a restored grant attests that
+  // the person asked to inspect a checkout in this run.
+  private readonly inspectionRoots = new WeakMap<Grant, readonly string[]>();
 
   protected override async onInit(): Promise<void> {
     this.storageId = await this.discoverDep('Storage') ?? undefined;
@@ -610,7 +614,7 @@ export class PermissionBroker extends Abject {
 
     this.on('deriveGrant', async (msg: AbjectMessage) => {
       const from = msg.routing.from;
-      const p = (msg.payload ?? {}) as DeriveSpec & { parentId?: string };
+      const p = (msg.payload ?? {}) as DeriveSpec & { parentId?: string; inspectionRoots?: unknown };
       if (typeof p.parentId !== 'string' || typeof p.holder !== 'string' || !p.holder) return { success: false, error: 'parentId and holder required' };
       if (p.conversationId) {
         // A respawned chat gets its persisted grant back, mode and all.
@@ -621,7 +625,7 @@ export class PermissionBroker extends Abject {
           return { success: true, grant: this.grantView(prior) };
         }
       }
-      const spec = { ...p };
+      const { inspectionRoots, ...spec } = p;
       if (!(await this.isBuiltInCaller(p.holder as AbjectId))) {
         // §8: an app or package holds Manual, ceiling Manual and may not derive,
         // unless the deriving holder names those fields; never above the parent.
@@ -636,6 +640,16 @@ export class PermissionBroker extends Abject {
       }
       const r = this.modeGrants.derive(p.parentId, from, spec);
       if (!r.ok) return { success: false, error: r.error };
+      // No authority comes from an agent supplying paths on its own derivation.
+      // Only a conversation's Chat can attach them to this turn or its goal.
+      const work = r.value;
+      if (Array.isArray(inspectionRoots) && work.inherit && !work.conversationId
+        && this.modeGrants.get(p.parentId)?.conversationId && this.unattendedRead(work)
+        && await this.isBuiltInCaller(from, ['Chat'])
+        && (work.taskId ? work.holder === from : await this.isBuiltInCaller(work.holder, ['GoalManager']))) {
+        const roots = inspectionRoots.filter((s): s is string => typeof s === 'string' && path.isAbsolute(s));
+        this.inspectionRoots.set(work, roots.map(s => path.resolve(s)));
+      }
       await this.grantsChanged();
       return { success: true, grant: this.grantView(r.value) };
     });
@@ -850,6 +864,7 @@ export class PermissionBroker extends Abject {
       : req.type === 'clipboard' ? ['Clipboard']
       : ['HttpClient', 'StreamClient'];
     const owners = await Promise.all(ownerNames.map(name => this.discoverDep(name)));
+    if (req.type !== 'directory' || msg.routing.from !== owners[0]) delete req.filesystemMethod;
     if (!owners.includes(msg.routing.from)) {
       if (req.callerId && req.callerId !== msg.routing.from) throw new Error('Only a capability owner may forward another caller');
       req.callerId = msg.routing.from;
@@ -1020,6 +1035,30 @@ export class PermissionBroker extends Abject {
 
   private grantCovers(g: Grant, type: string): boolean {
     return g.types.some(t => type === t || type.startsWith(`${t}:`) || type.startsWith(`${t}_`));
+  }
+
+  private unattendedRead(g: Grant): boolean {
+    const mode = this.modeGrants.effective(g);
+    return mode.beyond === 'deny' && !mode.readOnly && mode.reach !== 'ask';
+  }
+
+  /** Only a task of the named goal (or Chat's own turn) may use this scope.
+   * The capability owner resolves the physical path. The registry checks the
+   * checkout and any nested project's policy at the time of the read. */
+  private async permitsInspection(req: PermissionRequest, ctx: CallerContext): Promise<boolean> {
+    const g = ctx.grant;
+    if (!g?.taskId || g.taskId !== req.taskId || !g.inherit || !this.unattendedRead(g)
+      || ctx.workspaceId !== g.workspaceId || ctx.accessMode !== 'local' || ctx.exposed || !ctx.projectRegistryId
+      || !req.filesystemMethod || !['stat', 'exists', 'grantPath', 'ls', 'readdir', 'readFile'].includes(req.filesystemMethod)
+      || req.requestedResource !== req.resource || isSensitivePath(req.resource)
+      || (g.roots && !g.roots.some(root => isInside(root, req.resource)))) return false;
+    const parent = g.parent ? this.modeGrants.get(g.parent) : undefined;
+    const roots = this.inspectionRoots.get(g) ?? (parent && !parent.taskId ? this.inspectionRoots.get(parent) : undefined);
+    const root = roots?.find(r => isInside(r, req.resource));
+    if (!root) return false;
+    const verified = await this.request<boolean>(request(this.id, ctx.projectRegistryId, 'isUnregisteredCheckout',
+      { root, target: req.resource }), 5000).catch(() => false);
+    return verified === true && this.modeGrants.live(g) && this.unattendedRead(g);
   }
 
   /** For a grant holder the beyond axis replaces the global prompt mode; the floors are the same. */
@@ -1285,6 +1324,10 @@ export class PermissionBroker extends Abject {
           `${operation} inside trusted project "${project.name}" at ${effective}`, project, effective);
         return { decision: 'accept_once', asked: false };
       }
+    }
+    if (!project && operation === 'read' && !protectedPath(target) && await this.permitsInspection(req, ctx)) {
+      this.record(req, ctx, 'accept_once', false, 'Grant for this task to inspect a checkout named in chat', undefined, 'read');
+      return { decision: 'accept_once', asked: false };
     }
     return this.ask(req, ctx, undefined, `No standing ${operation} permission for this path`, project);
   }
@@ -2437,6 +2480,8 @@ interface Outcome {
 
 interface PermissionRequest {
   operation?: 'read' | 'write';
+  /** Supplied by HostFileSystem so a recursive operation cannot use a single-path read. */
+  filesystemMethod?: string;
   /** Holder-bound grant id; honoured only when callerId is its holder. */
   grantId?: string;
   requestedResource?: string;

@@ -283,6 +283,26 @@ function withCardText(entry: { content: string; card?: { text: string } }): stri
   return entry.card ? `${entry.content}${entry.content ? '\n\n' : ''}${entry.card.text}` : entry.content;
 }
 
+/** Only the literal list immediately following a direct inspection request.
+ * Never scan a goal description, attachment, transcript or tool result for paths. */
+export function requestedCheckouts(text: string): string[] {
+  if (/[\r\n\x60"“”]/.test(text)) return [];
+  const instruction = /(?:^|[.!?]\s+)(?:please\s+)?(?:inspect|review|read|look at|examine|analy[sz]e)\s+/i.exec(text);
+  if (!instruction) return [];
+  let rest = text.slice(instruction.index + instruction[0].length)
+    .replace(/^(?:(?:the|these|those)\s+)?(?:projects?|repos?|repositor(?:y|ies)|codebases?):?\s+/i, '');
+  const roots: string[] = [];
+  while (rest.startsWith('/')) {
+    // Bare absolute paths only. No dot segments, home expansion or globs.
+    const token = rest.split(/[\s,]/, 1)[0];
+    const root = token.replace(/[.!?]$/, '').replace(/\/$/, '');
+    if (!/^(?:\/[\w+-][\w.+-]*)+$/.test(root)) return [];
+    roots.push(root);
+    rest = rest.slice(token.length).replace(/^(?:,\s*(?:and\s+)?|\s+and\s+)/i, '');
+  }
+  return roots;
+}
+
 // ─── Chat-specific types ─────────────────────────────────────────────
 
 /** One undoable change to a conversation: the entries a clearing removed, or a title change. */
@@ -408,6 +428,9 @@ export class Chat extends Abject {
    */
   private edits = new UndoHistory<ChatEdit>({ maxSteps: 20, mergeMs: 0 });
   private turnContext?: ConversationContext;
+  /** Ephemeral provenance. A fresh chat cannot recover authority from history. */
+  private lastInspection?: { messageId: string; roots: string[] };
+  private turnInspection?: { roots: string[]; taskId?: string };
   /** Last goalActivity value emitted (dedupe transitions). */
   private lastGoalActivity?: boolean;
 
@@ -532,6 +555,7 @@ export class Chat extends Abject {
                 description: 'Send a message to the chat agent, as though the user typed it. While a goal runs, the message goes to that goal as a note.',
                 parameters: [
                   { name: 'message', type: { kind: 'primitive', primitive: 'string' }, description: 'The message text' },
+                  { name: 'typed', type: { kind: 'primitive', primitive: 'boolean' }, description: 'Own ChatWindow only. Text submitted from the composer.', optional: true },
                   { name: 'images', type: { kind: 'array', elementType: { kind: 'object', properties: {} } }, description: 'Pasted images: [{ name, mimeType, base64 }]', optional: true },
                 ],
                 returns: { kind: 'primitive', primitive: 'boolean' },
@@ -842,8 +866,8 @@ export class Chat extends Abject {
    * admitted only when JobManager's invocation context says AgentAbject
    * submitted it for a task that is this Chat's own.
    */
-  private async admitsAgentLoop(msg: AbjectMessage): Promise<boolean> {
-    if (!this.isPrivate) return true;
+  private async admitsAgentLoop(msg: AbjectMessage, expectedTask?: string): Promise<boolean> {
+    if (!this.isPrivate && !expectedTask) return true;
     const callerId = msg.routing.from;
     if (this.agentAbjectId && callerId === this.agentAbjectId) return true;
     const jobs = await this.discoverDep('JobManager');
@@ -852,6 +876,7 @@ export class Chat extends Abject {
       const context = await this.request<{ callerId?: AbjectId; taskId?: string } | null>(
         request(this.id, jobs, 'getInvocationContext', { messageId: msg.header.messageId }), 10_000);
       if (context?.callerId !== this.agentAbjectId || !context.taskId) return false;
+      if (expectedTask && context.taskId !== expectedTask) return false;
       const task = await this.request<{ agentId?: AbjectId } | null>(
         request(this.id, this.agentAbjectId, 'getTaskStatus', { taskId: context.taskId }), 10_000);
       return task?.agentId === this.id;
@@ -888,7 +913,7 @@ export class Chat extends Abject {
 
     this.on('sendMessage', async (msg: AbjectMessage) => {
       await this.requireViewer(msg);
-      const { message, images } = msg.payload as { message?: string; images?: ChatImage[] };
+      const { message, images, typed } = msg.payload as { message?: string; images?: ChatImage[]; typed?: boolean };
       const text = (message ?? '').trim();
       const pasted = Array.isArray(images) ? images.filter(i => i && typeof i.base64 === 'string' && i.base64.length > 0) : [];
       if (!text && pasted.length === 0) return false;
@@ -913,7 +938,9 @@ export class Chat extends Abject {
       }
       log.info(`[Chat] sendMessage: "${shown(text.slice(0, 80), this.isPrivate)}"`);
       if (pasted.length > 0) await this.commitImages(pasted);
-      this.runChatTask(text);
+      const person = this.windowId && msg.routing.from === this.windowId
+        ? typed === true : await this.isBuiltInCaller(msg.routing.from, ['CliServer']);
+      this.runChatTask(text, person);
       return true;
     });
 
@@ -1049,6 +1076,7 @@ export class Chat extends Abject {
         this.changed('undoStateChanged', this.edits.state());
       }
       this.conversationHistory = [];
+      this.lastInspection = undefined;
       // Drop persisted history too; the roster entry survives so the
       // conversation itself isn't deleted (ChatManager owns that).
       if (this.conversationId && this.storageId) {
@@ -1238,8 +1266,8 @@ export class Chat extends Abject {
       const { holder, holderLabel, conversationId } = (msg.payload ?? {}) as { holder?: string; holderLabel?: string; conversationId?: string };
       if (typeof holder !== 'string' || holder.length === 0) return { success: false, error: 'holder required' };
       const grantId = await this.deriveFromChatGrant(holder,
-        typeof holderLabel === 'string' ? holderLabel : 'Forked chat', undefined,
-        typeof conversationId === 'string' ? conversationId : undefined);
+        typeof holderLabel === 'string' ? holderLabel : 'Forked chat',
+        { conversationId: typeof conversationId === 'string' ? conversationId : undefined });
       return grantId ? { success: true, grantId } : { success: false, error: 'this chat holds no grant to derive from' };
     });
 
@@ -1314,10 +1342,14 @@ export class Chat extends Abject {
 
     this.on('agentAct', (msg: AbjectMessage) => {
       const { action, taskId } = msg.payload as { taskId: string; step: number; action: AgentAction };
-      const acted = this.isPrivate
-        ? this.admitsAgentLoop(msg).then((ok) => {
+      const inspection = this.turnInspection;
+      const acted = this.isPrivate || inspection
+        ? this.admitsAgentLoop(msg, inspection?.taskId).then((ok) => {
           if (!ok) throw new Error(PRIVATE_CONVERSATION_UNAVAILABLE);
-          return this.handleAgentAct(action, { id: msg.routing.from, taskId });
+          if (inspection && (!inspection.taskId || inspection.taskId !== taskId || inspection !== this.turnInspection)) {
+            throw new Error('Action does not belong to the active chat task');
+          }
+          return this.handleAgentAct(action, { id: msg.routing.from, taskId, inspectionRoots: inspection?.roots });
         })
         : this.handleAgentAct(action, { id: msg.routing.from, taskId });
       acted.then(
@@ -2315,7 +2347,7 @@ export class Chat extends Abject {
   // Agent act handler
   // ═══════════════════════════════════════════════════════════════════
 
-  private async handleAgentAct(action: AgentAction, caller: { id: AbjectId; taskId: string }): Promise<unknown> {
+  private async handleAgentAct(action: AgentAction, caller: { id: AbjectId; taskId: string; inspectionRoots?: string[] }): Promise<unknown> {
     log.info(`[Chat] handleAgentAct: action=${action.action}`);
 
     // A question for the person: its suggested answers ride with the question
@@ -2370,7 +2402,8 @@ export class Chat extends Abject {
           const context = shared?.context ?? captured;
           // The goal's grant: derived from this chat's, held by GoalManager,
           // which derives one per task for the agent that runs it.
-          const goalGrantId = await this.deriveFromChatGrant(this.goalManagerId, `Goal ${title.slice(0, 40)}`, undefined, undefined, true);
+          const goalGrantId = await this.deriveFromChatGrant(this.goalManagerId, `Goal ${title.slice(0, 40)}`,
+            { inherit: true, inspectionRoots: caller.inspectionRoots });
           const created = await this.request<{ goalId: string }>(request(this.id, this.goalManagerId, 'createGoal', {
             title: title.slice(0, 200), description, operationId: `chat:${caller.taskId}`,
             ...(goalGrantId ? { grantId: goalGrantId } : {}),
@@ -3047,7 +3080,9 @@ A single successful creation goal is a complete turn. End it with **done**.
    * one per goal it creates. Best effort: without a broker or a chat grant
    * the work runs as before, under whatever the broker finds for its caller.
    */
-  private async deriveFromChatGrant(holder: string, label: string, taskId?: string, conversationId?: string, inherit = false): Promise<string | undefined> {
+  private async deriveFromChatGrant(holder: string, label: string, scope:
+    { conversationId?: string } | { inherit: true; taskId?: string; inspectionRoots?: string[] },
+  ): Promise<string | undefined> {
     try {
       const broker = await this.discoverDep('PermissionBroker');
       if (!broker) return undefined;
@@ -3055,10 +3090,8 @@ A single successful creation goal is a complete turn. End it with **done**.
       const parentId = mine?.grant?.id ?? mine?.id;
       if (!parentId) return undefined;
       const r = await this.request<{ success: boolean; grant?: { id?: string } }>(request(this.id, broker, 'deriveGrant', {
-        parentId, holder, holderLabel: label, ...(taskId ? { taskId } : {}),
-        ...(conversationId ? { conversationId } : {}),
         // Work the chat started follows the chat's mode live; a fork keeps its own.
-        ...(inherit ? { inherit: true } : {}),
+        parentId, holder, holderLabel: label, ...scope,
       }), 5000);
       return r?.success ? r.grant?.id : undefined;
     } catch {
@@ -3088,7 +3121,12 @@ A single successful creation goal is a complete turn. End it with **done**.
       // This turn's task runs under a grant derived from the chat's, held by
       // this chat (the task's agent) and bound to the task id.
       const turnTaskId = `chat-turn-${String(this.id).slice(0, 8)}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-      turnGrantId = await this.deriveFromChatGrant(this.id, 'Chat task', turnTaskId, undefined, true);
+      turnGrantId = await this.deriveFromChatGrant(this.id, 'Chat task',
+        { inherit: true, taskId: turnTaskId, inspectionRoots: this.turnInspection?.roots });
+      // Without a grant the runtime chooses its own task id. Let the normal
+      // callback run, with no checkout authority to pass on.
+      if (!turnGrantId) this.turnInspection = undefined;
+      else if (this.turnInspection) this.turnInspection.taskId = turnTaskId;
       const { ticketId } = await this.request<{ ticketId: string }>(
         request(this.id, this.agentAbjectId!, 'startTask', {
           task: userText,
@@ -3276,7 +3314,9 @@ A single successful creation goal is a complete turn. End it with **done**.
     try {
       const firstLine = userText.split('\n').find(l => l.trim())?.trim() ?? userText.trim();
       const title = firstLine.length > 80 ? `${firstLine.slice(0, 80).trimEnd()}…` : firstLine;
-      const outcome = await this.handleAgentAct({ action: 'goal', title, description: userText.trim() } as AgentAction, { id: this.id, taskId: `route-${uuidv4()}` }) as { success: boolean; error?: string };
+      const outcome = await this.handleAgentAct({ action: 'goal', title, description: userText.trim() } as AgentAction, {
+        id: this.id, taskId: `route-${uuidv4()}`, inspectionRoots: this.turnInspection?.roots,
+      }) as { success: boolean; error?: string };
       if (!outcome.success) {
         // Fall back to the normal turn: nothing was created.
         return this.runTaskTurn(userText, this.conversationHistory.filter(e => e.media !== true).slice(-MAX_CONVERSATION_ENTRIES).map(e => ({ role: e.role, content: withCardText(e) })), desktop);
@@ -3297,9 +3337,18 @@ A single successful creation goal is a complete turn. End it with **done**.
     return `Before this reply reaches the user, audit it:\n\n"${draft}"\n\nYou created NO goal this turn, so you did not actually perform any action or observe any live state. Two things to check, and either one means this reply is not ready:\n\n1. Does it claim an action was done, report the state of a window/screen/deck, or say something was "verified"?\n2. Does it tell the user something is missing, unavailable, not installed, not registered, or beyond reach?\n\nThe second is a report on live state exactly as much as the first, and you cannot establish it from here. A name that failed to resolve means nothing is registered under that spelling — it does not mean the system lacks the capability, because a registered name cannot see a skill, tool, or connection acquired after registration, and much of what this system can do is reached through an agent rather than an object of that name.\n\nIf either is YES, respond now with a \`goal\` action that actually attempts what the user asked, and report the outcome — including a genuine inability — only from what that goal returns. If the reply is only a greeting, a question, or an answer built from facts already in this conversation, it's fine — respond with the same \`done\` unchanged. ${PRIVATE_AUDIT_EXCEPTION}`;
   }
 
-  private async runChatTask(userText: string): Promise<void> {
+  private async runChatTask(userText: string, fromPerson = false): Promise<void> {
     if (this.turnPhase !== 'idle') return;
     this.turnPhase = 'busy';
+    const previous = this.lastInspection;
+    this.lastInspection = undefined;
+    this.turnInspection = undefined;
+    if (fromPerson) {
+      const retry = previous && /^(?:continue|retry|try again)[.!]?$/i.test(userText)
+        && [...this.conversationHistory].reverse().find(e => e.role === 'user')?.id === previous.messageId;
+      const roots = retry ? previous.roots : requestedCheckouts(userText);
+      if (roots.length) this.turnInspection = { roots };
+    }
     this.emitGoalActivity();
 
     // The user's message joins the transcript. Skipped when empty (an
@@ -3312,6 +3361,7 @@ A single successful creation goal is a complete turn. End it with **done**.
       this.markQuestionAnswered();
       const id = uuidv4();
       this.recordEntry({ id, role: 'user', content: userText });
+      if (this.turnInspection) this.lastInspection = { messageId: id, roots: this.turnInspection.roots };
       this.appendMessage('user', 'You', userText, false, id);
       this.schedulePersist();
       this.maybeAutoTitle(userText);
@@ -3412,6 +3462,7 @@ A single successful creation goal is a complete turn. End it with **done**.
       await this.notify(`Chat error: ${shown(errMsg.slice(0, 80), this.isPrivate)}`, 'error');
     }
 
+    this.turnInspection = undefined;
     this.turnPhase = 'idle';
     this.emitGoalActivity();
     // Idle first, so a listener may send the next message on hearing this.

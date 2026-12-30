@@ -55,7 +55,7 @@ export const MODE_PRESETS: readonly ModePreset[] = [
     mode: { reach: 'edit', beyond: 'ask', readOnly: false } },
   { name: 'auto', label: 'Auto', description: 'Runs what the project allows, asks past that.',
     mode: { reach: 'full', beyond: 'ask', readOnly: false } },
-  { name: 'unattended', label: 'Unattended', description: 'Never asks: does what its reach allows and denies the rest.',
+  { name: 'unattended', label: 'Unattended', description: 'Never asks. Can read local Git checkouts you explicitly ask to inspect for this task. Denies actions beyond reach.',
     mode: { reach: 'edit', beyond: 'deny', readOnly: false } },
   { name: 'fullAccess', label: 'Full access', description: 'Never asks and allows past reach. Floors still apply.',
     mode: { reach: 'full', beyond: 'allow', readOnly: false } },
