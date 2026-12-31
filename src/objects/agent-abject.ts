@@ -33,6 +33,13 @@ import {
 import type { JobResult } from './job-manager.js';
 import { classifyPatternPriority } from './prompt-diet.js';
 import {
+  PendingQuestionTracker,
+  SILENCE_IS_NOT_CONSENT_NOTICE,
+  DECLINED_CONSENT_NOTICE,
+  type DialogOutcomeInput,
+  type QuestionResolution,
+} from './pending-questions.js';
+import {
   TaskTelemetryAccumulator,
   type TaskTelemetrySnapshot,
   type TurnTelemetrySample,
@@ -1912,11 +1919,13 @@ The registered object must implement these handlers to participate in the agent 
           entry.state.phase = 'error';
           entry.state.error = 'Cancelled';
           this.cancelDescendants(taskId);
+          void this.withdrawPendingQuestions(taskId);
           this.notifyAgentCancelled(entry, 'goal stopped');
         }
         continue;
       }
       this.taskEntries.delete(taskId);
+      this.pendingQuestions.clearTask(taskId);
       const idx = this.taskOrder.indexOf(taskId);
       if (idx >= 0) this.taskOrder.splice(idx, 1);
       for (const [key, streaming] of this.streamingEntries) if (streaming === entry) this.streamingEntries.delete(key);
@@ -1947,13 +1956,39 @@ The registered object must implement these handlers to participate in the agent 
       child.status='error'; child.error='Parent task cancelled';
       this.cancelledBeforeStart.set(child.taskId,Date.now());
       const entry=this.taskEntries.get(child.taskId);
-      if (entry && !entry.finished) { entry.state.phase='error'; entry.state.error=child.error; this.notifyAgentCancelled(entry,child.error); }
+      if (entry && !entry.finished) { entry.state.phase='error'; entry.state.error=child.error; void this.withdrawPendingQuestions(child.taskId); this.notifyAgentCancelled(entry,child.error); }
       this.cancelDescendants(child.taskId);
     }
   }
 
   private deliveryTimer?: ReturnType<typeof setInterval>;
   private sessionStoreId?: AbjectId;
+  private dialogBrokerId?: AbjectId;
+  private readonly pendingQuestions = new PendingQuestionTracker();
+
+  private async resolveDialogBrokerId(): Promise<AbjectId | undefined> {
+    if (this.dialogBrokerId) return this.dialogBrokerId;
+    const id = await this.discoverDep('DialogBroker');
+    if (id) this.dialogBrokerId = id;
+    return this.dialogBrokerId;
+  }
+
+  private withdrawPendingQuestions(taskId: string): Promise<string[]> {
+    const cancelled = this.pendingQuestions.markCancelled(taskId);
+    const dialogIds = cancelled.map(r => r.dialogId);
+    if (dialogIds.length === 0) return Promise.resolve([]);
+    return (async () => {
+      const brokerId = await this.resolveDialogBrokerId();
+      if (brokerId) {
+        await Promise.allSettled(
+          dialogIds.map(dialogId =>
+            this.request(request(this.id, brokerId, 'cancel', { dialogId })).catch(() => false),
+          ),
+        );
+      }
+      return dialogIds;
+    })();
+  }
 
   private async checkpointSession(entry: TaskEntry, outstandingOperation: unknown = entry.outstandingOperation): Promise<void> {
     // A private task keeps nothing in Storage: it lives in memory and ends with its goal.
@@ -1969,6 +2004,9 @@ The registered object must implement these handlers to participate in the agent 
         taskPrompt: entry.taskPrompt, responseSchema: entry.responseSchema, dispatchTupleId: entry.dispatchTupleId, predictions: entry.predictions,
         injectedKnowledge: entry.injectedKnowledge, knowledgeScopes: entry.knowledgeScopes, refreshKnowledgePrompt: entry.refreshKnowledgePrompt, patternSelections: entry.patternSelections, knowledgeLabels: entry.knowledgeLabels, readOnly: entry.readOnly, payloads: entry.payloads, archivedPayloads: entry.archivedPayloads, payloadSeq: entry.payloadSeq, pendingPrediction: entry.pendingPrediction, goalNotes: entry.goalNotes, goalNotesShown: entry.goalNotesShown, specialist,
         ...(entry.compactionBreaker ? { compactionBreaker: entry.compactionBreaker.toSnapshot() } : {}),
+        ...(this.pendingQuestions.listForTask(entry.state.id).length > 0
+          ? { pendingQuestions: this.pendingQuestions.serializeTask(entry.state.id) }
+          : {}),
         children: [...this.delegations.values()].filter(d=>d.parentTaskId===entry.state.id) }),
       outstandingOperation, ...(usage?{usage}:{}),
       ...(entry.delivery ? { outbox: [entry.delivery] } : {}),
@@ -2032,6 +2070,7 @@ The registered object must implement these handlers to participate in the agent 
     this.jobManagerId = await this.discoverDep('JobManager') ?? undefined;
     this.goalManagerId = await this.discoverDep('GoalManager') ?? undefined;
     this.tupleSpaceId = await this.discoverDep('TupleSpace') ?? undefined;
+    this.dialogBrokerId = await this.discoverDep('DialogBroker') ?? undefined;
     // No TupleSpace watcher and no periodic scan: under the Scrum model,
     // ScrumMaster places tasks via enqueueTask. AgentAbject runs the OTA
     // loop for each queued task and pops the next one when the current
@@ -2062,9 +2101,13 @@ The registered object must implement these handlers to participate in the agent 
           entry.state.phase = 'error';
           entry.state.error = 'AgentAbject stopped';
         }
+        await this.withdrawPendingQuestions(taskId);
       }
       q.pending.length = 0;
       void agentId;
+    }
+    for (const taskId of this.taskEntries.keys()) {
+      await this.withdrawPendingQuestions(taskId);
     }
     this.agentTaskQueues.clear();
   }
@@ -2274,6 +2317,13 @@ The registered object must implement these handlers to participate in the agent 
             ? CompactionCircuitBreaker.fromSnapshot(stored.compactionBreaker as CompactionCircuitBreakerSnapshot)
             : new CompactionCircuitBreaker() };
         for (const child of stored.children ?? []) this.delegations.set(child.taskId,{...child,status:child.status==='done'?'done':'error',error:child.status==='done'?undefined:'Interrupted child: inspect its session before continuing'});
+        if (stored.pendingQuestions && typeof stored.pendingQuestions === 'object') {
+          const prevTaskId = (stored.pendingQuestions as { taskId?: unknown }).taskId;
+          if (typeof prevTaskId === 'string' && prevTaskId.length > 0 && prevTaskId !== taskId) {
+            this.pendingQuestions.clearTask(prevTaskId);
+          }
+          this.pendingQuestions.restoreTask({ ...(stored.pendingQuestions as Record<string, unknown>), taskId });
+        }
         this.taskEntries.set(taskId, entry); this.taskOrder.unshift(taskId);
         let queue = this.agentTaskQueues.get(agent.agentId);
         if (!queue) { queue = { inFlight: new Map(), pending: [] }; this.agentTaskQueues.set(agent.agentId, queue); }
@@ -2721,6 +2771,7 @@ The registered object must implement these handlers to participate in the agent 
       delete entry.compactionBreaker;
       this.taskEntries.delete(taskId);
       this.traceArchives.delete(taskId);
+      this.pendingQuestions.clearTask(taskId);
       const idx = this.taskOrder.indexOf(taskId);
       if (idx >= 0) this.taskOrder.splice(idx, 1);
       return { released: true };
@@ -2782,6 +2833,7 @@ The registered object must implement these handlers to participate in the agent 
     this.on('cancelTask', async (msg: AbjectMessage) => {
       const { taskId, agentId: hintedAgent, reason } = msg.payload as { taskId: string; agentId?: AbjectId; reason?: unknown };
       this.cancelDescendants(taskId);
+      await this.withdrawPendingQuestions(taskId);
       // First check in-flight tasks
       const entry = this.taskEntries.get(taskId);
       if (entry && (entry.state.phase !== 'done' || entry.settling) && entry.state.phase !== 'error') {
@@ -2872,6 +2924,7 @@ The registered object must implement these handlers to participate in the agent 
           entry.state.error = cancelReason;
           cancelled++;
           this.cancelDescendants(taskId);
+          await this.withdrawPendingQuestions(taskId);
           this.notifyAgentCancelled(entry, 'goal stopped');
           log.info(`cancelTasksByGoal: cancelled in-flight task ${taskId} for goal ${goalId}`);
         }
@@ -6833,32 +6886,146 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
       // The conversation following this goal shows the question as a card.
       const goalId = entry.goalId ?? entry.incomingGoalId;
       const choices = cleanChoices((action as { choices?: unknown }).choices);
+      const requiresConsent = (action as { requiresConsent?: unknown }).requiresConsent === true;
+      const rawTimeoutMs = (action as { timeoutMs?: unknown }).timeoutMs;
+      const validTimeoutMs = typeof rawTimeoutMs === 'number' && Number.isFinite(rawTimeoutMs) && rawTimeoutMs > 0
+        ? rawTimeoutMs
+        : undefined;
+      if (entry.state.phase === 'error') {
+        return {
+          result: { success: true, data: { question, status: 'cancelled', answered: false, consented: false } },
+          message: `[Cancelled] The question "${question.slice(0, 200)}" was not sent because the task was cancelled. ${SILENCE_IS_NOT_CONSENT_NOTICE}`,
+        };
+      }
+      const brokerId = await this.resolveDialogBrokerId();
+      if (!brokerId) {
+        return {
+          result: { success: true, data: { question, status: 'unknown', answered: false, consented: false } },
+          message: `[No answer] Nobody answered "${question.slice(0, 200)}". ${SILENCE_IS_NOT_CONSENT_NOTICE} Do not proceed with consent-gated actions; take only what the request itself plainly authorizes, or stop and report what is unclear.`,
+        };
+      }
       // DialogBroker reaches whoever answers (a window on the desktop, the
       // abject command in a terminal). The person may take a while, so the
       // caller hears the task is waiting on them rather than idle.
       const waiting = () => this.keepCallerAlive(entry, 'waiting', 'waiting for the person to answer');
       waiting();
       const heartbeat = this.setRecurringTimer(waiting, AgentAbject.JOB_KEEPALIVE_MS);
-      let ended: PromptOutcome;
+      let tracked;
+      let rawOutcome: DialogOutcomeInput;
       try {
-        ended = await this.promptOutcome({
-          title: `${agentName} has a question`, message: question.slice(0, 2000), placeholder: 'Your answer',
+        const opened = await this.request<{ dialogId: string; status: 'pending'; openedAt: number }>(
+          request(this.id, brokerId, 'openPrompt', {
+            kind: 'prompt',
+            title: `${agentName} has a question`,
+            message: question.slice(0, 2000),
+            placeholder: 'Your answer',
+            taskId: entry.state.id,
+            ...(goalId ? { goalId } : {}),
+            ...(choices ? { choices } : {}),
+          }),
+        );
+        tracked = this.pendingQuestions.open({
+          taskId: entry.state.id,
+          dialogId: opened.dialogId,
+          question,
+          openedAt: opened.openedAt,
           ...(goalId ? { goalId } : {}),
           ...(choices ? { choices } : {}),
+          ...(requiresConsent ? { requiresConsent: true } : {}),
         });
+        if ((entry.state.phase as string) === 'error') {
+          await this.withdrawPendingQuestions(entry.state.id);
+          return {
+            result: {
+              success: true,
+              data: {
+                requestId: tracked.requestId,
+                dialogId: tracked.dialogId,
+                question,
+                status: 'cancelled',
+                answered: false,
+                consented: false,
+              },
+            },
+            message: `[Cancelled] The question "${question.slice(0, 200)}" was withdrawn because the task was cancelled. ${SILENCE_IS_NOT_CONSENT_NOTICE}`,
+          };
+        }
+        try {
+          rawOutcome = await this.request<DialogOutcomeInput>(
+            request(this.id, brokerId, 'awaitDialog', {
+              dialogId: opened.dialogId,
+              ...(validTimeoutMs !== undefined ? { timeoutMs: validTimeoutMs, cancelOnTimeout: true } : {}),
+            }),
+            validTimeoutMs !== undefined ? Math.max(300_000, validTimeoutMs + 30_000) : 300_000,
+          );
+        } catch {
+          void this.request(request(this.id, brokerId, 'cancel', { dialogId: opened.dialogId })).catch(() => false);
+          rawOutcome = { answered: false, confirmed: false, status: 'timed_out', timedOut: true };
+        }
       } finally {
         this.cancelTimer(heartbeat);
       }
-      if (ended.outcome === 'declined') {
-        return { result: { success: true, data: { question, answered: false, declined: true } },
-          message: `[Declined] The person saw "${question.slice(0, 200)}" and cancelled it rather than answer. Treat that as their choice: carry on with what the request itself supports, or finish and say plainly what is still needed and why.` };
+      const resolution: QuestionResolution = this.pendingQuestions.applyOutcome(tracked.requestId, rawOutcome);
+      if (resolution.status === 'declined') {
+        return {
+          result: {
+            success: true,
+            data: {
+              requestId: resolution.requestId,
+              dialogId: resolution.dialogId,
+              question,
+              status: resolution.status,
+              answered: false,
+              declined: true,
+              consented: false,
+            },
+          },
+          message: `[Declined] The person saw "${question.slice(0, 200)}" and cancelled it rather than answer. ${resolution.notice ?? DECLINED_CONSENT_NOTICE} Treat that as their choice: carry on only with what the request itself supports without assuming consent, or finish and say plainly what is still needed and why.`,
+        };
       }
-      const answer = ended.outcome === 'answered' ? ended.value : null;
-      if (answer === null || !answer.trim()) {
-        return { result: { success: true, data: { question, answered: false } },
-          message: `[No answer] Nobody answered "${question.slice(0, 200)}". Take the reading the request most plainly supports and say which one you took, or stop and report what is unclear.` };
+      const answer = resolution.status === 'answered' && resolution.consented
+        ? (typeof resolution.value === 'string' && resolution.value.trim()
+            ? resolution.value
+            : (typeof resolution.option === 'string' && resolution.option.trim() ? resolution.option : null))
+        : null;
+      if (answer === null) {
+        const tag = resolution.status === 'timed_out'
+          ? 'Timed out'
+          : resolution.status === 'cancelled'
+            ? 'Cancelled'
+            : 'No answer';
+        return {
+          result: {
+            success: true,
+            data: {
+              requestId: resolution.requestId,
+              dialogId: resolution.dialogId,
+              question,
+              status: resolution.status,
+              answered: false,
+              consented: false,
+            },
+          },
+          message: `[${tag}] Nobody answered "${question.slice(0, 200)}". ${resolution.notice ?? SILENCE_IS_NOT_CONSENT_NOTICE} Do not proceed with consent-gated actions; take only what the request itself plainly authorizes, or stop and report what is unclear.`,
+        };
       }
-      return { result: { success: true, data: { question, answered: true, answer } }, message: `[Answer] ${answer}` };
+      return {
+        result: {
+          success: true,
+          data: {
+            requestId: resolution.requestId,
+            dialogId: resolution.dialogId,
+            question,
+            status: resolution.status,
+            answered: true,
+            consented: true,
+            answer,
+            ...(resolution.option !== undefined ? { option: resolution.option } : {}),
+            ...(resolution.via !== undefined ? { via: resolution.via } : {}),
+          },
+        },
+        message: `[Answer] ${answer}`,
+      };
     }
     if (action.action === 'read_context') {
       const goalId = entry.goalId ?? entry.incomingGoalId;
@@ -8649,6 +8816,7 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
         delete e.compactionBreaker;
         this.taskEntries.delete(id);
         this.traceArchives.delete(id);
+        this.pendingQuestions.clearTask(id);
         this.taskOrder.splice(i, 1);
         terminal--;
       }
@@ -8785,6 +8953,7 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
   protected override checkInvariants(): void {
     super.checkInvariants();
     this.traceArchives.checkInvariants();
+    this.pendingQuestions.checkInvariants();
     for (const entry of this.taskEntries.values()) {
       this.checkTaskEntryInvariants(entry);
     }
