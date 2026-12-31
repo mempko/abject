@@ -41,6 +41,16 @@ import {
   TaskTraceArchive,
   TraceArchiveStore,
 } from './trace-archive.js';
+import {
+  CompactionCircuitBreaker,
+  classifyProviderFault,
+  hasImageParts,
+  repairToolPairs,
+  stripImages,
+  stripReasoning,
+  type CompactionCircuitBreakerSnapshot,
+  type HealableMessage,
+} from './message-healing.js';
 import { PROFILE_TAG } from '../core/knowledge.js';
 import type { EntryEvidence } from '../core/learning.js';
 import { confidenceOf, contextKey, isReadOperation, type Confidence } from '../core/surprise.js';
@@ -699,6 +709,8 @@ interface TaskEntry {
   pendingActions?: AgentAction[];
   /** Per-task token, prompt-cache, cost, and wall-time telemetry accumulator. */
   telemetry?: TaskTelemetryAccumulator;
+  /** Per-task circuit breaker guarding repeated or ineffective LLM compaction loops. */
+  compactionBreaker?: CompactionCircuitBreaker;
 }
 
 /**
@@ -1956,6 +1968,7 @@ The registered object must implement these handlers to participate in the agent 
       snapshot: encodeAgentState({ state: entry.state, config: entry.config, systemPrompt: entry.systemPrompt,
         taskPrompt: entry.taskPrompt, responseSchema: entry.responseSchema, dispatchTupleId: entry.dispatchTupleId, predictions: entry.predictions,
         injectedKnowledge: entry.injectedKnowledge, knowledgeScopes: entry.knowledgeScopes, refreshKnowledgePrompt: entry.refreshKnowledgePrompt, patternSelections: entry.patternSelections, knowledgeLabels: entry.knowledgeLabels, readOnly: entry.readOnly, payloads: entry.payloads, archivedPayloads: entry.archivedPayloads, payloadSeq: entry.payloadSeq, pendingPrediction: entry.pendingPrediction, goalNotes: entry.goalNotes, goalNotesShown: entry.goalNotesShown, specialist,
+        ...(entry.compactionBreaker ? { compactionBreaker: entry.compactionBreaker.toSnapshot() } : {}),
         children: [...this.delegations.values()].filter(d=>d.parentTaskId===entry.state.id) }),
       outstandingOperation, ...(usage?{usage}:{}),
       ...(entry.delivery ? { outbox: [entry.delivery] } : {}),
@@ -2256,7 +2269,10 @@ The registered object must implement these handlers to participate in the agent 
           goalId: current.goalId, dispatchTupleId: stored.dispatchTupleId, parentTaskId: current.parentId, predictions: stored.predictions, injectedKnowledge: stored.injectedKnowledge, patternSelections: stored.patternSelections,
           knowledgeLabels: stored.knowledgeLabels, readOnly: stored.readOnly === true ? true : undefined,
           knowledgeScopes: stored.knowledgeScopes, refreshKnowledgePrompt: stored.refreshKnowledgePrompt,
-          payloads: stored.payloads, archivedPayloads: stored.archivedPayloads, payloadSeq: stored.payloadSeq, pendingPrediction: undefined, goalNotes: stored.goalNotes, goalNotesShown: stored.goalNotesShown, sessionId: p.id, sessionRevision: resumed.session.revision, telemetry: new TaskTelemetryAccumulator() };
+          payloads: stored.payloads, archivedPayloads: stored.archivedPayloads, payloadSeq: stored.payloadSeq, pendingPrediction: undefined, goalNotes: stored.goalNotes, goalNotesShown: stored.goalNotesShown, sessionId: p.id, sessionRevision: resumed.session.revision, telemetry: new TaskTelemetryAccumulator(),
+          compactionBreaker: stored.compactionBreaker && typeof stored.compactionBreaker === 'object' && stored.compactionBreaker.version === 1
+            ? CompactionCircuitBreaker.fromSnapshot(stored.compactionBreaker as CompactionCircuitBreakerSnapshot)
+            : new CompactionCircuitBreaker() };
         for (const child of stored.children ?? []) this.delegations.set(child.taskId,{...child,status:child.status==='done'?'done':'error',error:child.status==='done'?undefined:'Interrupted child: inspect its session before continuing'});
         this.taskEntries.set(taskId, entry); this.taskOrder.unshift(taskId);
         let queue = this.agentTaskQueues.get(agent.agentId);
@@ -2701,6 +2717,8 @@ The registered object must implement these handlers to participate in the agent 
       if (!entry.finished || (entry.state.phase !== 'done' && entry.state.phase !== 'error')) {
         return { released: false };
       }
+      entry.compactionBreaker?.reset();
+      delete entry.compactionBreaker;
       this.taskEntries.delete(taskId);
       this.traceArchives.delete(taskId);
       const idx = this.taskOrder.indexOf(taskId);
@@ -5604,12 +5622,24 @@ The registered object must implement these handlers to participate in the agent 
       this.markConversationObserved(entry);
       this.anchorContext(entry, sent, llmResult.usage);
       this.recordTurnTelemetry(entry, llmResult.usage, llmResult.execution?.model);
+      entry.compactionBreaker?.recordTurnSuccess();
     } catch (err) {
-      if (!isContextOverflowError(err)) throw err;
-      // The budget estimate was wrong for this model — characters are only a
-      // proxy for tokens. Losing the step here would end the task on an error
-      // the harness can fix, so compact hard and try once more.
-      llmResult = await this.recoverFromOverflow(entry, streamRequest, budget, err);
+      const fault = classifyProviderFault(err);
+      const effectiveFault = fault !== 'other'
+        ? fault
+        : (isContextOverflowError(err) ? 'context_overflow' : 'other');
+      if (effectiveFault === 'context_overflow') {
+        // The budget estimate was wrong for this model — characters are only a
+        // proxy for tokens. Losing the step here would end the task on an error
+        // the harness can fix, so compact hard and try once more.
+        llmResult = await this.recoverFromOverflow(entry, streamRequest, budget, err);
+      } else if (effectiveFault === 'image_rejection') {
+        llmResult = await this.recoverFromImageRejection(entry, streamRequest, err);
+      } else if (effectiveFault === 'role_order') {
+        llmResult = await this.recoverFromRoleOrderFault(entry, streamRequest, route, err);
+      } else {
+        throw err;
+      }
     } finally {
       this.streamingEntries.delete(streamRequest.header.messageId);
     }
@@ -7460,12 +7490,21 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
    * step. Compaction targets half the failing budget, because landing just
    * under the limit that was just refused invites a second refusal.
    */
+  private compactionBreakerFor(entry: TaskEntry): CompactionCircuitBreaker {
+    if (!entry.compactionBreaker) {
+      entry.compactionBreaker = new CompactionCircuitBreaker();
+    }
+    return entry.compactionBreaker;
+  }
+
   private async recoverFromOverflow(
     entry: TaskEntry,
     original: ReturnType<typeof request>,
     budget: { soft: number; hard: number; windowTokens?: number },
     cause: unknown,
   ): Promise<LLMThinkResult> {
+    const breaker = this.compactionBreakerFor(entry);
+    breaker.recordContextOverflow();
     const used = (entry.overflowRecoveries ?? 0) + 1;
     entry.overflowRecoveries = used;
     const agentName = this.registeredAgents.get(entry.agentId)?.name ?? 'Unknown';
@@ -7493,6 +7532,89 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
       this.markConversationObserved(entry);
       this.anchorContext(entry, sent, result.usage);
       this.recordTurnTelemetry(entry, result.usage, result.execution?.model);
+      breaker.recordTurnSuccess();
+      return result;
+    } catch (retryErr) {
+      if (classifyProviderFault(retryErr) === 'context_overflow' || isContextOverflowError(retryErr)) {
+        breaker.recordContextOverflow({ afterCompaction: true });
+      }
+      throw retryErr;
+    } finally {
+      this.streamingEntries.delete(retry.header.messageId);
+    }
+  }
+
+  private async recoverFromImageRejection(
+    entry: TaskEntry,
+    original: ReturnType<typeof request>,
+    cause: unknown,
+  ): Promise<LLMThinkResult> {
+    const msgs = entry.state.llmMessages as unknown as HealableMessage[];
+    if (!hasImageParts(msgs)) {
+      throw cause;
+    }
+    const stripped = stripImages(msgs);
+    entry.state.llmMessages = stripped.messages as unknown as AgentMessage[];
+    const agentName = this.registeredAgents.get(entry.agentId)?.name ?? 'Unknown';
+    log.warn(`[${agentName}] Provider rejected image content — stripped image parts and retrying`);
+
+    const retry = request(this.id, this.llmId!, 'stream', {
+      ...(original.payload as Record<string, unknown>),
+      messages: AgentAbject.forModel(entry.state.llmMessages),
+    });
+    this.streamingEntries.set(retry.header.messageId, entry);
+    const sent = { count: entry.state.llmMessages.length, chars: conversationTextChars(entry.state.llmMessages) };
+    try {
+      const result = await this.request<LLMThinkResult>(retry, 120000);
+      entry.state.execution = result.execution;
+      this.markConversationObserved(entry);
+      this.anchorContext(entry, sent, result.usage);
+      this.recordTurnTelemetry(entry, result.usage, result.execution?.model);
+      entry.compactionBreaker?.recordTurnSuccess();
+      return result;
+    } finally {
+      this.streamingEntries.delete(retry.header.messageId);
+    }
+  }
+
+  private async recoverFromRoleOrderFault(
+    entry: TaskEntry,
+    original: ReturnType<typeof request>,
+    route: { provider?: string; model?: string },
+    cause: unknown,
+  ): Promise<LLMThinkResult> {
+    const originalMsgs = entry.state.llmMessages as unknown as HealableMessage[];
+    const beforeSig = JSON.stringify(originalMsgs);
+    const targetModelKey = route.provider || route.model
+      ? {
+        ...(route.provider ? { provider: route.provider } : {}),
+        ...(route.model ? { model: route.model } : {}),
+      }
+      : undefined;
+    let healed = repairToolPairs(stripReasoning(originalMsgs, targetModelKey).messages).messages;
+    if (JSON.stringify(healed) === beforeSig && targetModelKey !== undefined) {
+      healed = repairToolPairs(stripReasoning(originalMsgs).messages).messages;
+    }
+    if (JSON.stringify(healed) === beforeSig) {
+      throw cause;
+    }
+    entry.state.llmMessages = healed as unknown as AgentMessage[];
+    const agentName = this.registeredAgents.get(entry.agentId)?.name ?? 'Unknown';
+    log.warn(`[${agentName}] Provider rejected message role order or reasoning blocks — healed conversation and retrying`);
+
+    const retry = request(this.id, this.llmId!, 'stream', {
+      ...(original.payload as Record<string, unknown>),
+      messages: AgentAbject.forModel(entry.state.llmMessages),
+    });
+    this.streamingEntries.set(retry.header.messageId, entry);
+    const sent = { count: entry.state.llmMessages.length, chars: conversationTextChars(entry.state.llmMessages) };
+    try {
+      const result = await this.request<LLMThinkResult>(retry, 120000);
+      entry.state.execution = result.execution;
+      this.markConversationObserved(entry);
+      this.anchorContext(entry, sent, result.usage);
+      this.recordTurnTelemetry(entry, result.usage, result.execution?.model);
+      entry.compactionBreaker?.recordTurnSuccess();
       return result;
     } finally {
       this.streamingEntries.delete(retry.header.messageId);
@@ -7627,7 +7749,7 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
     // "every system message, plus the same number of real turns as before".
     const systemCount = entry.systemMessageCount ?? 1;
     const pinnedTurns = Math.max(0, entry.config.pinnedMessageCount - 1);
-    const pinnedCount = systemCount + pinnedTurns;
+    const pinnedCount = Math.min(systemCount + pinnedTurns, task.llmMessages.length);
 
     requireNonNegative(pinnedCount, 'pinnedCount');
     // 1. Count cap — cheap, always apply first.
@@ -7722,35 +7844,7 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
     }
     log.info(`trimConversation: ${after.chars} budget chars (${after.basis}; raw ${conversationTextChars(task.llmMessages)}) over hard ${hardBudget} — compacting`);
 
-    try {
-      this.llmId = await this.cachedDepOrThrow('LLM', this.llmId);
-      const result = await this.request<{ messages: typeof task.llmMessages; originalChars: number; compressedChars: number; methods: string[] }>(
-        request(this.id, this.llmId, 'compress', {
-          messages: task.llmMessages,
-          onBehalfOf: this.registeredAgents.get(entry.agentId)?.name,
-          goalId: entry.config.budgetGoalId ?? entry.goalId ?? entry.incomingGoalId, taskId: entry.state.id,
-          ...(entry.private ? { private: true } : {}),
-          options: {
-            targetChars: hardBudget,
-            pinnedCount,
-            keepRecent: AgentAbject.KEEP_RECENT_MESSAGES,
-            taskHint: entry.state.task,
-          },
-        }),
-        120000,
-      );
-      task.llmMessages = result.messages;
-      this.traceArchiveFor(task)?.recordCompaction({
-        step: AgentAbject.traceStep(task.step),
-        strategy: result.methods.length > 0 ? result.methods.join('+') : 'llm_compress',
-        ...(Number.isFinite(result.originalChars) ? { beforeTokens: Math.max(0, Math.ceil(result.originalChars / 4)) } : {}),
-        ...(Number.isFinite(result.compressedChars) ? { afterTokens: Math.max(0, Math.ceil(result.compressedChars / 4)) } : {}),
-      });
-      log.info(`trimConversation: compressed ${result.originalChars} → ${result.compressedChars} chars (${result.methods.join('+')})`);
-    } catch (err) {
-      // Compression unavailable (LLM gone, timeout) — losing raw history
-      // beats a 400. Drop the middle block, then enforce the budget locally.
-      log.warn(`trimConversation: compress failed (${err instanceof Error ? err.message : String(err)}) — falling back to local truncation`);
+    const dropMiddleLocally = (strategy: string): void => {
       const keepRecent = AgentAbject.KEEP_RECENT_MESSAGES;
       const middleEnd = Math.max(pinnedCount, task.llmMessages.length - keepRecent);
       if (middleEnd > pinnedCount) {
@@ -7762,9 +7856,59 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
         ];
         this.traceArchiveFor(task)?.recordCompaction({
           step: AgentAbject.traceStep(task.step),
-          strategy: 'local_drop_middle',
+          strategy,
           archivedRange: { fromIndex: pinnedCount, toIndex: middleEnd },
         });
+      }
+    };
+
+    const breaker = this.compactionBreakerFor(entry);
+    const decision = breaker.canCompact();
+    if (!decision.allowed) {
+      log.warn(`trimConversation: compaction circuit breaker tripped (${decision.reason ?? 'tripped'}) — skipping LLM.compress and falling back to local truncation`);
+      dropMiddleLocally('circuit_breaker_local_drop');
+    } else {
+      try {
+        this.llmId = await this.cachedDepOrThrow('LLM', this.llmId);
+        const result = await this.request<{ messages: typeof task.llmMessages; originalChars: number; compressedChars: number; methods: string[] }>(
+          request(this.id, this.llmId, 'compress', {
+            messages: task.llmMessages,
+            onBehalfOf: this.registeredAgents.get(entry.agentId)?.name,
+            goalId: entry.config.budgetGoalId ?? entry.goalId ?? entry.incomingGoalId, taskId: entry.state.id,
+            ...(entry.private ? { private: true } : {}),
+            options: {
+              targetChars: hardBudget,
+              pinnedCount,
+              keepRecent: AgentAbject.KEEP_RECENT_MESSAGES,
+              taskHint: entry.state.task,
+            },
+          }),
+          120000,
+        );
+        task.llmMessages = result.messages;
+        const beforeChars = Number.isFinite(result.originalChars) && result.originalChars > 0
+          ? result.originalChars
+          : Math.max(1, after.chars);
+        const afterChars = Number.isFinite(result.compressedChars) && result.compressedChars >= 0
+          ? result.compressedChars
+          : Math.max(0, conversationTextChars(result.messages));
+        const tripState = breaker.recordCompactionSuccess(beforeChars, afterChars);
+        if (tripState.tripped) {
+          log.warn(`trimConversation: compaction circuit breaker tripped (${tripState.reason ?? 'insufficient reduction'}) — subsequent compactions will use local truncation`);
+        }
+        this.traceArchiveFor(task)?.recordCompaction({
+          step: AgentAbject.traceStep(task.step),
+          strategy: result.methods.length > 0 ? result.methods.join('+') : 'llm_compress',
+          ...(Number.isFinite(result.originalChars) ? { beforeTokens: Math.max(0, Math.ceil(result.originalChars / 4)) } : {}),
+          ...(Number.isFinite(result.compressedChars) ? { afterTokens: Math.max(0, Math.ceil(result.compressedChars / 4)) } : {}),
+        });
+        log.info(`trimConversation: compressed ${result.originalChars} → ${result.compressedChars} chars (${result.methods.join('+')})`);
+      } catch (err) {
+        breaker.recordCompactionFailure(err);
+        // Compression unavailable (LLM gone, timeout) — losing raw history
+        // beats a 400. Drop the middle block, then enforce the budget locally.
+        log.warn(`trimConversation: compress failed (${err instanceof Error ? err.message : String(err)}) — falling back to local truncation`);
+        dropMiddleLocally('local_drop_middle');
       }
     }
 
@@ -8501,6 +8645,8 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
       // Only entries whose state machine has exited are prunable; a
       // cancelled-but-still-running machine still touches its entry.
       if (e.finished) {
+        e.compactionBreaker?.reset();
+        delete e.compactionBreaker;
         this.taskEntries.delete(id);
         this.traceArchives.delete(id);
         this.taskOrder.splice(i, 1);
@@ -8583,6 +8729,9 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
   private checkTaskEntryInvariants(entry: TaskEntry): void {
     if (entry.telemetry) {
       entry.telemetry.checkInvariants();
+    }
+    if (entry.compactionBreaker) {
+      entry.compactionBreaker.checkInvariants();
     }
     if (entry.payloadSeq !== undefined) {
       invariant(entry.payloadSeq >= 0, 'TaskEntry.payloadSeq must be non-negative');
