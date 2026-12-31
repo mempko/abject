@@ -233,6 +233,8 @@ export { ObjectAgent, OBJECT_AGENT_ID } from './objects/object-agent.js';
 export { DocumentMap, DOCUMENT_MAP_ID } from './objects/document-map.js';
 export { Cartographer, CARTOGRAPHER_ID } from './objects/cartographer.js';
 export * from './core/map-page.js';
+export { HeadTailBuffer, truncateMiddle, DEFAULT_HEAD_TAIL_BUFFER_BYTES, DEFAULT_MIDDLE_TRUNCATE_CHARS } from './core/tool-output.js';
+export type { HeadTailBufferStats, MiddleTruncationOptions, MiddleTruncationResult } from './core/tool-output.js';
 export { ExternalProjectRegistry, EXTERNAL_PROJECT_REGISTRY_ID, ALWAYS_PROTECTED, AUTONOMY_LEVELS, autonomyRank, minAutonomy } from './objects/external-project-registry.js';
 export type { ExternalProject, IsolationMode, AutonomyLevel } from './objects/external-project-registry.js';
 export { PermissionBroker, PERMISSION_BROKER_ID, ceilingFor } from './objects/permission-broker.js';

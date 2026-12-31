@@ -23,7 +23,7 @@ import type { PackageView, PackageDirView, PackageProblem } from './packages.js'
 import type { PackageSettingSpec } from '../sandbox/extensions.js';
 import { parsePrivateHost } from './capabilities/address-policy.js';
 import type { UpdateStatus } from './app-updater.js';
-import type { SettingsBySection, SettingsSectionId } from './settings-manager.js';
+import { DEFAULT_SHELL_MAX_TIMEOUT_MS, type SettingsBySection, type SettingsSectionId } from './settings-manager.js';
 import { AiSettingsPane, settingsError, type AiPaneHost } from './ai-settings-pane.js';
 
 const log = new Log('GlobalSettings');
@@ -487,6 +487,7 @@ export class GlobalSettings extends Abject {
   private fsRemoveBtnId?: AbjectId;
   // Shell
   private shellEnabledCheckboxId?: AbjectId;
+  private shellMaxTimeoutInputId?: AbjectId;
   private shellCmdInputId?: AbjectId;
   private shellAddBtnId?: AbjectId;
   private shellCmdListId?: AbjectId;
@@ -523,6 +524,7 @@ export class GlobalSettings extends Abject {
   private fsAllowedPaths: string[] = [];
   private fsReadOnly = false;
   private shellEnabled = true;
+  private shellMaxTimeoutMs = DEFAULT_SHELL_MAX_TIMEOUT_MS;
   private shellAllowedCmds: string[] = [];
   private shellDeniedCmds: string[] = [];
   /**
@@ -670,6 +672,7 @@ undo() / redo() take back the last change made in this window to the AI settings
     this.fsAllowedPaths = [...m.filesystem.allowedPaths];
     this.fsReadOnly = m.filesystem.readOnly;
     this.shellEnabled = m.shell.enabled;
+    this.shellMaxTimeoutMs = m.shell.maxTimeoutMs;
     this.shellAllowedCmds = [...m.shell.allowedCommands];
     this.shellDeniedCmds = [...m.shell.deniedCommands];
     this.objectPermissions = new Map(Object.entries(m.shell.objectRules)
@@ -2267,6 +2270,7 @@ undo() / redo() take back the last change made in this window to the AI settings
     this.fsPathListId = undefined;
     this.fsRemoveBtnId = undefined;
     this.shellEnabledCheckboxId = undefined;
+    this.shellMaxTimeoutInputId = undefined;
     this.shellCmdInputId = undefined;
     this.shellAddBtnId = undefined;
     this.shellCmdListId = undefined;
@@ -2761,6 +2765,7 @@ undo() / redo() take back the last change made in this window to the AI settings
     await this.refreshObjectPermLists();
     await set(this.fsReadOnlyCheckboxId, { checked: this.fsReadOnly });
     await set(this.shellEnabledCheckboxId, { checked: this.shellEnabled });
+    await set(this.shellMaxTimeoutInputId, { text: String(this.shellMaxTimeoutMs) });
     await set(this.webEnabledCheckboxId, { checked: this.webEnabled });
     await set(this.promptModeSelectId, { selectedIndex: Math.max(0, PROMPT_MODE_OPTIONS.indexOf(this.promptMode)) });
   }
@@ -2980,6 +2985,27 @@ undo() / redo() take back the last change made in this window to the AI settings
     await this.request(request(this.id, this.shellEnabledCheckboxId, 'addDependent', {}));
     await this.request(request(this.id, shellBody, 'addLayoutChild', {
       widgetId: this.shellEnabledCheckboxId,
+      sizePolicy: { vertical: 'fixed', horizontal: 'expanding' },
+      preferredSize: { height: 28 },
+    }));
+
+    const { widgetIds: [shellTimeoutLabelId, shellTimeoutInputId] } = await this.request<{ widgetIds: AbjectId[] }>(
+      request(this.id, this.widgetManagerId!, 'create', { specs: [
+        { type: 'label', windowId: this.windowId, text: 'Max command timeout (ms)',
+          style: { color: this.theme.textHeading, fontSize: 12 } },
+        { type: 'textInput', windowId: this.windowId,
+          placeholder: String(DEFAULT_SHELL_MAX_TIMEOUT_MS),
+          text: String(this.shellMaxTimeoutMs) },
+      ]})
+    );
+    this.shellMaxTimeoutInputId = shellTimeoutInputId;
+    await this.request(request(this.id, shellBody, 'addLayoutChild', {
+      widgetId: shellTimeoutLabelId,
+      sizePolicy: { vertical: 'fixed', horizontal: 'expanding' },
+      preferredSize: { height: 18 },
+    }));
+    await this.request(request(this.id, shellBody, 'addLayoutChild', {
+      widgetId: this.shellMaxTimeoutInputId,
       sizePolicy: { vertical: 'fixed', horizontal: 'expanding' },
       preferredSize: { height: 28 },
     }));
@@ -3235,11 +3261,27 @@ undo() / redo() take back the last change made in this window to the AI settings
    * and pushes them to the capability objects.
    */
   private async savePermissions(): Promise<void> {
+    if (this.shellMaxTimeoutInputId) {
+      try {
+        const raw = (await this.request<string>(
+          request(this.id, this.shellMaxTimeoutInputId, 'getValue', {})
+        ))?.trim();
+        if (raw) {
+          const parsed = Number(raw);
+          if (!Number.isFinite(parsed)) {
+            await this.rejectWith('Could not save permissions: Max command timeout must be a number in ms');
+            return;
+          }
+          this.shellMaxTimeoutMs = Math.round(parsed);
+        }
+      } catch { /* widget gone */ }
+    }
     const sections: Array<[SettingsSectionId, Record<string, unknown>]> = [
       ['filesystem', { allowedPaths: this.fsAllowedPaths, readOnly: this.fsReadOnly }],
       ['shell', {
         enabled: this.shellEnabled, allowedCommands: this.shellAllowedCmds, deniedCommands: this.shellDeniedCmds,
         objectRules: Object.fromEntries(this.objectPermissions),
+        maxTimeoutMs: this.shellMaxTimeoutMs,
       }],
       ['web', { enabled: this.webEnabled, allowedDomains: this.webAllowedDomains, deniedDomains: this.webDeniedDomains, privateHosts: this.webPrivateHosts }],
     ];

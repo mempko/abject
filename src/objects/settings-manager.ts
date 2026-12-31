@@ -138,11 +138,17 @@ export interface AiSettings {
   pending: PendingRoutes | null;
 }
 export interface AuthSettings { enabled: boolean; username: string; password: SecretValue }
+export const DEFAULT_SHELL_MAX_TIMEOUT_MS = 900_000;
+export const MIN_SHELL_MAX_TIMEOUT_MS = 1_000;
+export const MAX_SHELL_MAX_TIMEOUT_MS = 86_400_000;
+
 export interface FilesystemSettings { allowedPaths: string[]; readOnly: boolean }
 export interface ShellSettings {
   enabled: boolean;
   allowedCommands: string[];
   deniedCommands: string[];
+  /** Maximum per-command timeout in milliseconds (policy cap for ShellExecutor). */
+  maxTimeoutMs: number;
   /** Per-object rules by object name: programs it may run, and programs it may not. */
   objectRules: Record<string, ObjectCommandRules>;
   /** Commands each skill was allowed to run (granted from a permission prompt). */
@@ -196,6 +202,7 @@ const STORAGE_KEY_FS_READ_ONLY = 'global-settings:fsReadOnly';
 const STORAGE_KEY_SHELL_ENABLED = 'global-settings:shellEnabled';
 const STORAGE_KEY_SHELL_ALLOWED_CMDS = 'global-settings:shellAllowedCmds';
 const STORAGE_KEY_SHELL_DENIED_CMDS = 'global-settings:shellDeniedCmds';
+const STORAGE_KEY_SHELL_MAX_TIMEOUT_MS = 'global-settings:shellMaxTimeoutMs';
 const STORAGE_KEY_WEB_ENABLED = 'global-settings:webEnabled';
 const STORAGE_KEY_WEB_ALLOWED_DOMAINS = 'global-settings:webAllowedDomains';
 const STORAGE_KEY_WEB_DENIED_DOMAINS = 'global-settings:webDeniedDomains';
@@ -330,7 +337,7 @@ export class SettingsManager extends Abject {
 
   // Permissions
   private fs: FilesystemSettings = { allowedPaths: [], readOnly: false };
-  private shell = { enabled: true, allowedCommands: [] as string[], deniedCommands: [] as string[] };
+  private shell = { enabled: true, allowedCommands: [] as string[], deniedCommands: [] as string[], maxTimeoutMs: DEFAULT_SHELL_MAX_TIMEOUT_MS };
   private objectRules = new Map<string, ObjectCommandRules>();
   private skillGrants = new Map<string, string[]>();
   private web: WebSettings = { enabled: true, allowedDomains: [], deniedDomains: [], privateHosts: [] };
@@ -474,6 +481,12 @@ export class SettingsManager extends Abject {
     invariant(PROMPT_MODES.includes(this.promptMode), 'SettingsManager: unknown permission prompt mode');
     invariant(!this.auth.enabled || (this.auth.username !== '' && this.auth.password !== ''), 'SettingsManager: login enabled without credentials');
     invariant(this.providerDescById.size === new Set(this.providerDescriptions.map(d => d.id)).size, 'SettingsManager: provider index out of step with the descriptions');
+    invariant(
+      Number.isFinite(this.shell.maxTimeoutMs) &&
+        this.shell.maxTimeoutMs >= MIN_SHELL_MAX_TIMEOUT_MS &&
+        this.shell.maxTimeoutMs <= MAX_SHELL_MAX_TIMEOUT_MS,
+      'SettingsManager: shell.maxTimeoutMs out of range',
+    );
   }
 
   private setupHandlers(): void {
@@ -782,6 +795,7 @@ export class SettingsManager extends Abject {
           enabled: this.shell.enabled,
           allowedCommands: [...this.shell.allowedCommands],
           deniedCommands: [...this.shell.deniedCommands],
+          maxTimeoutMs: this.shell.maxTimeoutMs,
           objectRules: Object.fromEntries([...this.objectRules].map(([k, v]) => [k, { allow: [...v.allow], deny: [...v.deny] }])),
           skillGrants: Object.fromEntries([...this.skillGrants].map(([k, v]) => [k, [...v]])),
         } as SettingsBySection[S];
@@ -844,6 +858,14 @@ export class SettingsManager extends Abject {
           { key: 'enabled', label: 'Shell enabled', type: 'boolean' },
           { key: 'allowedCommands', label: 'Allowed commands', type: 'list' },
           { key: 'deniedCommands', label: 'Denied commands', type: 'list' },
+          {
+            key: 'maxTimeoutMs',
+            label: 'Max command timeout (ms)',
+            type: 'number',
+            min: MIN_SHELL_MAX_TIMEOUT_MS,
+            max: MAX_SHELL_MAX_TIMEOUT_MS,
+            description: 'Maximum per-command timeout in milliseconds (1,000 to 86,400,000; default 900,000).',
+          },
           { key: 'objectRules', label: 'Per-object rules', type: 'rules', description: 'Object name to the programs it may (allow) or may not (deny) run, whatever the arguments.' },
           { key: 'skillGrants', label: 'Skill grants', type: 'grants', description: 'Commands each skill was allowed to run.' },
         ],
@@ -1083,13 +1105,23 @@ export class SettingsManager extends Abject {
       }
       this.web = next;
     } else {
-      this.knownKeys(values, ['enabled', 'allowedCommands', 'deniedCommands', 'objectRules', 'skillGrants'], 'shell');
+      this.knownKeys(values, ['enabled', 'allowedCommands', 'deniedCommands', 'maxTimeoutMs', 'objectRules', 'skillGrants'], 'shell');
       const next = { ...this.shell };
       if (values.enabled !== undefined) { precondition(typeof values.enabled === 'boolean', 'enabled must be true or false'); next.enabled = values.enabled as boolean; }
       for (const key of ['allowedCommands', 'deniedCommands'] as const) {
         if (values[key] === undefined) continue;
         precondition(isStringList(values[key]), `${key} must be a list of commands`);
         next[key] = cleanList(values[key] as string[]);
+      }
+      if (values.maxTimeoutMs !== undefined) {
+        precondition(
+          typeof values.maxTimeoutMs === 'number' &&
+            Number.isFinite(values.maxTimeoutMs) &&
+            values.maxTimeoutMs >= MIN_SHELL_MAX_TIMEOUT_MS &&
+            values.maxTimeoutMs <= MAX_SHELL_MAX_TIMEOUT_MS,
+          `maxTimeoutMs must be a number between ${MIN_SHELL_MAX_TIMEOUT_MS} and ${MAX_SHELL_MAX_TIMEOUT_MS}`,
+        );
+        next.maxTimeoutMs = Math.round(values.maxTimeoutMs);
       }
       this.shell = next;
       if (values.objectRules !== undefined) await this.replaceObjectRules(values.objectRules);
@@ -1586,10 +1618,17 @@ export class SettingsManager extends Abject {
     // capability object keeps its own defaults.
     const fsRo = await this.fetch<string>(STORAGE_KEY_FS_READ_ONLY);
     const shellEn = await this.fetch<string>(STORAGE_KEY_SHELL_ENABLED);
+    const shellMaxTimeoutRaw = await this.fetch<string>(STORAGE_KEY_SHELL_MAX_TIMEOUT_MS);
     const webEn = await this.fetch<string>(STORAGE_KEY_WEB_ENABLED);
-    if (fsRo === null && shellEn === null && webEn === null) return;
+    if (fsRo === null && shellEn === null && shellMaxTimeoutRaw === null && webEn === null) return;
     if (fsRo !== null) this.fs.readOnly = fsRo === 'true';
     if (shellEn !== null) this.shell.enabled = shellEn === 'true';
+    if (shellMaxTimeoutRaw !== null && shellMaxTimeoutRaw !== '') {
+      const parsed = Number(shellMaxTimeoutRaw);
+      if (Number.isFinite(parsed) && parsed >= MIN_SHELL_MAX_TIMEOUT_MS && parsed <= MAX_SHELL_MAX_TIMEOUT_MS) {
+        this.shell.maxTimeoutMs = Math.round(parsed);
+      }
+    }
     if (webEn !== null) this.web.enabled = webEn === 'true';
     const list = async (key: string): Promise<string[] | undefined> => {
       const parsed = this.parseJson<unknown>(await this.fetch<string>(key));
@@ -1611,6 +1650,7 @@ export class SettingsManager extends Abject {
     await this.store('set', STORAGE_KEY_SHELL_ENABLED, String(this.shell.enabled));
     await this.store('set', STORAGE_KEY_SHELL_ALLOWED_CMDS, JSON.stringify(this.shell.allowedCommands));
     await this.store('set', STORAGE_KEY_SHELL_DENIED_CMDS, JSON.stringify(this.shell.deniedCommands));
+    await this.store('set', STORAGE_KEY_SHELL_MAX_TIMEOUT_MS, String(this.shell.maxTimeoutMs));
     await this.store('set', STORAGE_KEY_WEB_ENABLED, String(this.web.enabled));
     await this.store('set', STORAGE_KEY_WEB_ALLOWED_DOMAINS, JSON.stringify(this.web.allowedDomains));
     await this.store('set', STORAGE_KEY_WEB_DENIED_DOMAINS, JSON.stringify(this.web.deniedDomains));
@@ -1704,7 +1744,10 @@ export class SettingsManager extends Abject {
   private async propagatePermissions(): Promise<void> {
     await this.applyCapabilityQuietly('HostFileSystem', 'updatePermissions', { allowedPaths: this.fs.allowedPaths, readOnly: this.fs.readOnly });
     await this.applyCapabilityQuietly('ShellExecutor', 'updatePermissions', {
-      enabled: this.shell.enabled, allowedCommands: this.shell.allowedCommands, deniedCommands: this.shell.deniedCommands,
+      enabled: this.shell.enabled,
+      allowedCommands: this.shell.allowedCommands,
+      deniedCommands: this.shell.deniedCommands,
+      maxTimeoutMs: this.shell.maxTimeoutMs,
     });
     // Terminal starts a shell too, so the same master switch governs it.
     await this.applyCapabilityQuietly('Terminal', 'updatePermissions', { enabled: this.shell.enabled });

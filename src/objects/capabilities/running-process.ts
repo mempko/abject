@@ -4,22 +4,27 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { Abject } from '../../core/abject.js';
+import { DEFAULT_HEAD_TAIL_BUFFER_BYTES, HeadTailBuffer } from '../../core/tool-output.js';
 import type { AbjectId, AbjectMessage } from '../../core/types.js';
 import { trackChild, untrackIfGone } from '../../runtime/child-processes.js';
 
+const DEFAULT_PREVIEW_BYTES = 65536;
+
 export interface ProcessSpec {
   command: string; args?: string[]; shell?: boolean; cwd?: string;
-  env?: NodeJS.ProcessEnv; timeout?: number; owner: AbjectId; supervisor: AbjectId; taskId?: string;
+  env?: NodeJS.ProcessEnv; timeout?: number; maxBufferBytes?: number; previewBytes?: number;
+  owner: AbjectId; supervisor: AbjectId; taskId?: string;
 }
 export class RunningProcess extends Abject {
   private child?: ChildProcess;
   private logFile?: fs.FileHandle;
   private logDir?: string;
+  private logPath?: string;
   private outputBytes = 0;
-  private stdout = '';
-  private stderr = '';
+  private readonly previewBytes: number;
+  private stdoutBuf: HeadTailBuffer;
+  private stderrBuf: HeadTailBuffer;
   private truncatedStreams = new Set<'stdout' | 'stderr'>();
-  private droppedLines = 0;
   private exitCode?: number;
   private processError?: string;
   private cancelled = false;
@@ -57,26 +62,51 @@ export class RunningProcess extends Abject {
       return { success: true };
     });
     this.on('stop', msg => { this.authorize(msg); this.terminate(); return this.processStatus(); });
-    this.on('wait', async msg => { this.authorize(msg); await this.completion; return { ...this.processStatus(), stdout: this.stdout, stderr: this.stderr, outputObjectId: this.id }; });
+    const maxBufferBytes = this.spec.maxBufferBytes ?? DEFAULT_HEAD_TAIL_BUFFER_BYTES;
+    this.previewBytes = this.spec.previewBytes !== undefined
+      ? Math.max(0, Math.floor(this.spec.previewBytes))
+      : DEFAULT_PREVIEW_BYTES;
+    this.stdoutBuf = new HeadTailBuffer(maxBufferBytes);
+    this.stderrBuf = new HeadTailBuffer(maxBufferBytes);
+    this.on('wait', async msg => {
+      this.authorize(msg);
+      await this.completion;
+      return {
+        ...this.processStatus(),
+        stdout: this.previewText(this.stdoutBuf),
+        stderr: this.previewText(this.stderrBuf),
+        outputObjectId: this.id,
+      };
+    });
+  }
+  private previewText(buf: HeadTailBuffer): string {
+    const text = buf.toString();
+    if (this.previewBytes > 0 && text.length > this.previewBytes) {
+      return text.slice(-this.previewBytes);
+    }
+    return text;
   }
   private authorize(msg: AbjectMessage): void {
     if (msg.routing.from !== this.spec.owner && msg.routing.from !== this.spec.supervisor) throw new Error('Process belongs to another caller');
   }
   private processStatus(): Record<string, unknown> {
-    return { processId: this.id, taskId: this.spec.taskId, state: this.closed ? this.cancelled ? 'cancelled' : 'completed' : this.cancelled ? 'stopping' : 'running', exitCode: this.exitCode, error: this.processError, outputBytes: this.outputBytes, elapsedMs: Date.now() - this.processStartedAt, truncated: this.truncatedStreams.size > 0, truncatedStreams: [...this.truncatedStreams], droppedLines: this.droppedLines };
+    const outStats = this.stdoutBuf.stats();
+    const errStats = this.stderrBuf.stats();
+    return { processId: this.id, taskId: this.spec.taskId, state: this.closed ? this.cancelled ? 'cancelled' : 'completed' : this.cancelled ? 'stopping' : 'running', exitCode: this.exitCode, error: this.processError, outputBytes: this.outputBytes, droppedBytes: outStats.droppedBytes + errStats.droppedBytes, droppedLines: outStats.droppedLines + errStats.droppedLines, outputLogPath: this.logPath, elapsedMs: Date.now() - this.processStartedAt, truncated: this.truncatedStreams.size > 0, truncatedStreams: [...this.truncatedStreams] };
   }
   protected override async onInit(): Promise<void> {
     this.logDir = await fs.mkdtemp(path.join(os.tmpdir(), 'abject-process-'));
-    this.logFile = await fs.open(path.join(this.logDir, 'output.log'), 'w+');
+    this.logPath = path.join(this.logDir, 'output.log');
+    this.logFile = await fs.open(this.logPath, 'w+');
     this.child = spawn(this.spec.command, this.spec.args ?? [], { cwd: this.spec.cwd, env: this.spec.env, shell: this.spec.shell, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
     trackChild(this.child.pid, `process: ${this.spec.command}`, { group: true });
     const append = (kind: 'stdout' | 'stderr', data: Buffer) => {
-      const combined = this[kind] + data.toString();
-      if (combined.length > 65536) {
+      const buf = kind === 'stdout' ? this.stdoutBuf : this.stderrBuf;
+      buf.append(data);
+      const stats = buf.stats();
+      if (stats.truncated || (this.previewBytes > 0 && stats.totalBytes > this.previewBytes)) {
         this.truncatedStreams.add(kind);
-        this.droppedLines += (combined.slice(0, -65536).match(/\n/g) ?? []).length;
       }
-      this[kind] = combined.slice(-65536);
       this.outputBytes += data.length;
       // Pause the producing stream until the disk write finishes: retained
       // output is bounded by stream backpressure, not an unbounded promise queue.

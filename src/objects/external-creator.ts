@@ -126,8 +126,39 @@ export interface VerificationReceipt {
 const BASELINE_KEY = 'externalcreator:baseline';
 
 /** Long enough for a real build; short enough that a hung command is noticed. */
-const BASH_TIMEOUT_MS = 120_000;
+export const BASH_TIMEOUT_MS = 120_000;
 const VERIFY_TIMEOUT_MS = 900_000;
+const MAX_BASH_RPC_TIMEOUT_MS = 86_400_000;
+
+/** Validate optional `bash` action timeout (ms). Undefined defaults to BASH_TIMEOUT_MS. */
+export function validateBashTimeout(
+  raw: unknown,
+): { ok: true; timeoutMs: number; explicit: boolean } | { ok: false; error: string } {
+  if (raw === undefined) {
+    return { ok: true, timeoutMs: BASH_TIMEOUT_MS, explicit: false };
+  }
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+    const rendered = typeof raw === 'string' ? JSON.stringify(raw) : String(raw);
+    return {
+      ok: false,
+      error: `bash "timeout" must be a positive finite number in milliseconds (got ${rendered})`,
+    };
+  }
+  return { ok: true, timeoutMs: raw, explicit: true };
+}
+
+type ShellExecOutput = {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  truncated?: unknown;
+  effectiveTimeoutMs?: number;
+  timeoutClamped?: boolean;
+  truncationMode?: 'none' | 'middle' | 'tail';
+  retainedOutputHint?: string;
+  outputLogPath?: string;
+  outputObjectId?: AbjectId;
+};
 
 // ══════════════════════════════════════════════════════════════════════
 // 1. INFRASTRUCTURE
@@ -990,14 +1021,15 @@ clean result I did not observe.`;
     command: string,
     timeoutMs: number,
     cwd?: string,
-  ): Promise<{ stdout: string; stderr: string; exitCode: number; truncated?: unknown; outputObjectId?: AbjectId }> {
+  ): Promise<ShellExecOutput> {
     if (extra.cancelled) throw new Error('Task cancelled');
     const shellId = await this.shell();
     if (extra.cancelled) throw new Error('Task cancelled');
-    const result = await this.call<{ stdout: string; stderr: string; exitCode: number; truncated?: unknown; outputObjectId?: AbjectId }>(
+    const rpcTimeoutMs = Math.min(timeoutMs, MAX_BASH_RPC_TIMEOUT_MS) + 30_000;
+    const result = await this.call<ShellExecOutput>(
       shellId, 'exec',
       { command, taskId: extra.taskId, shell: true, cwd: cwd ?? extra.workRoot, timeout: timeoutMs, untrusted: this.isUntrusted(extra) },
-      timeoutMs + 30_000,
+      rpcTimeoutMs,
     );
     if (result.outputObjectId) (extra.commandOutputs ??= new Set()).add(result.outputObjectId);
     return result;
@@ -2081,13 +2113,18 @@ clean result I did not observe.`;
   private async opBash(extra: TaskExtra, action: AgentAction): Promise<{ success: boolean; data?: unknown; error?: string; payload?: string }> {
     const command = String(action.command ?? '');
     if (!command) return { success: false, error: 'bash requires a "command" string' };
-    const timeout = typeof action.timeout === 'number' ? action.timeout : BASH_TIMEOUT_MS;
+    const validatedTimeout = validateBashTimeout(action.timeout);
+    if (!validatedTimeout.ok) return { success: false, error: validatedTimeout.error };
+    const timeout = validatedTimeout.timeoutMs;
     const cwd = action.cwd ? this.resolveWorkPath(extra, String(action.cwd)) : extra.workRoot;
 
     // A declared check has the same evidence/reuse rules regardless of which
     // action requested it. Do not guess equivalence for arbitrary shell code.
     if (cwd === extra.workRoot && [extra.project?.checkCommand, extra.project?.verifyCommand].includes(command.trim())) {
-      const verified = await this.opVerify(extra, { ...action, timeout, full: command.trim() === extra.project?.verifyCommand });
+      const verifyAction = validatedTimeout.explicit
+        ? { ...action, timeout, full: command.trim() === extra.project?.verifyCommand }
+        : { ...action, full: command.trim() === extra.project?.verifyCommand };
+      const verified = await this.opVerify(extra, verifyAction);
       const data = verified.data as { exitCode?: number; verification?: string; outputTruncated?: unknown } | undefined;
       extra.lastCommand = { command: command.slice(0, 300), exitCode: data?.exitCode ?? null,
         stdoutTail: (data?.verification ?? '').slice(-1500), stderrTail: '', truncated: !!data?.outputTruncated };
@@ -2098,7 +2135,7 @@ clean result I did not observe.`;
     this.reportProgress(extra, 'acting', command.slice(0, 80));
     if (!ExternalCreator.isReadOnlyCommand(command)) extra.shellMayHaveWritten = true;
     const before = await this.verificationSnapshot(extra);
-    let r: { stdout: string; stderr: string; exitCode: number; truncated?: unknown; outputObjectId?: AbjectId };
+    let r: ShellExecOutput;
     try { r = await this.runCommand(extra, command, timeout, cwd); }
     catch (err) {
       extra.unknownEffects = true; extra.mutationsSinceVerify++; this.taintVerifyBaseline(extra);
@@ -2118,19 +2155,36 @@ clean result I did not observe.`;
       // are unknown; a command that cannot write leaves nothing to verify.
       extra.unknownEffects = true;
     }
-    this.audit(extra, `bash exit=${r.exitCode}: ${command.slice(0, 160)}`);
+    this.audit(extra, `bash exit=${r.exitCode}${r.effectiveTimeoutMs !== undefined ? ` timeout=${r.effectiveTimeoutMs}ms${r.timeoutClamped ? '(clamped)' : ''}` : ''}: ${command.slice(0, 160)}`);
 
     const body = [
-      `exit ${r.exitCode}`,
+      `exit ${r.exitCode}${r.timeoutClamped && r.effectiveTimeoutMs !== undefined ? ` (timeout clamped to ${r.effectiveTimeoutMs}ms)` : ''}`,
       r.stdout ? `stdout:\n${r.stdout}` : '',
       r.stderr ? `stderr:\n${r.stderr}` : '',
+      r.truncated && r.retainedOutputHint ? `[output truncated (${r.truncationMode ?? 'middle'}): ${r.retainedOutputHint}]` : '',
     ].filter(Boolean).join('\n');
 
     // Preserve the real command outcome and its output reference on both paths.
-    const summary = { exitCode: r.exitCode, outputObjectId: r.outputObjectId, truncated: r.truncated,
-      continuation: r.truncated && r.outputObjectId ? 'The command preview omitted output. Read retained output from offset 0 before rerunning a diff or inspection command; continue at nextOffset until totalBytes.' : undefined,
-      stdoutTail: r.stdout.slice(-2000), stderrTail: r.stderr.slice(-2000),
-      readOutput: r.outputObjectId ? { action: 'read_output', id: r.outputObjectId, offset: 0, length: 30000 } : undefined };
+    const continuation = r.truncated
+      ? (r.retainedOutputHint
+          ?? (r.outputObjectId
+            ? 'The command preview omitted middle output (head + tail kept). Read retained output from offset 0 before rerunning a diff or inspection command; continue at nextOffset until totalBytes.'
+            : undefined))
+      : undefined;
+    const summary = {
+      exitCode: r.exitCode,
+      outputObjectId: r.outputObjectId,
+      truncated: r.truncated,
+      ...(r.effectiveTimeoutMs !== undefined ? { effectiveTimeoutMs: r.effectiveTimeoutMs } : {}),
+      ...(r.timeoutClamped !== undefined ? { timeoutClamped: r.timeoutClamped } : {}),
+      ...(r.truncationMode !== undefined ? { truncationMode: r.truncationMode } : {}),
+      ...(r.retainedOutputHint !== undefined ? { retainedOutputHint: r.retainedOutputHint } : {}),
+      ...(r.outputLogPath !== undefined ? { outputLogPath: r.outputLogPath } : {}),
+      continuation,
+      stdoutTail: r.stdout.slice(-2000),
+      stderrTail: r.stderr.slice(-2000),
+      readOutput: r.outputObjectId ? { action: 'read_output', id: r.outputObjectId, offset: 0, length: 30000 } : undefined,
+    };
     return { ...bulkAwareResult(body), success: r.exitCode === 0,
       data: body.length > 8000 ? summary : { ...summary, output: body },
       ...(r.exitCode !== 0 ? { error: `Command exited ${r.exitCode}; inspect output and truncation metadata.` } : {}) };
@@ -3590,11 +3644,11 @@ Live project configuration and observed results take precedence over historical 
 
 # Actions
 
-- {"action":"read_output","id":"<outputObjectId>","offset":0,"length":30000} — inspect retained command output through its owner (expires after an hour or restart). A truncated command preview omits earlier bytes: start at offset 0 and continue at nextOffset up to totalBytes. Read these pages before rerunning an inspection command; payload previews alone do not cover the original output.
+- {"action":"read_output","id":"<outputObjectId>","offset":0,"length":30000} — inspect retained command output through its owner (expires after an hour or restart). A truncated command preview keeps head and tail and omits middle bytes: start at offset 0 and continue at nextOffset up to totalBytes. Read these pages before rerunning an inspection command; payload previews alone do not cover the original output.
 - {"action":"read","path":"src/x.ts","offset":1,"limit":200} — read a file. Paths are relative to the project root. A truncated read tells you the offset to continue from.
 - {"action":"write","path":"src/x.ts","content":"..."} — create a file or replace one wholesale.
 - {"action":"edit","path":"src/x.ts","edits":[{"oldText":"...","newText":"..."}],"more":false} — the normal way to change a file. Every oldText is matched against the file as it is now, must be unique, and must not overlap another edit in the same call. If any fails, NOTHING is written and you get every failure at once.
-- {"action":"bash","command":"pnpm build","timeout":120000} — run a command in the project. A non-zero exit is information, not an error. Write each command so its words can be read as they stand: plain commands joined by && or ; are checked against the permissions already granted, while a command that builds its own arguments ($(...) or backticks, eval, a pipe into a shell) cannot be checked and waits for a person to approve it. To check something before acting, run the check as its own command, read the output, then act.
+- {"action":"bash","command":"pnpm build","timeout":120000} — run a command in the project. Optional timeout is in ms (default 120000, must be a positive finite number, capped by maxTimeoutMs; the result reports effectiveTimeoutMs and timeoutClamped). Large output is middle-truncated (head + tail kept) with retainedOutputHint and outputObjectId for paging the full output via read_output. A non-zero exit is information, not an error. Write each command so its words can be read as they stand: plain commands joined by && or ; are checked against the permissions already granted, while a command that builds its own arguments ($(...) or backticks, eval, a pipe into a shell) cannot be checked and waits for a person to approve it. To check something before acting, run the check as its own command, read the output, then act.
 - {"action":"grep","pattern":"foo","glob":"*.ts","context":2} — search contents; returns file:line.
 - {"action":"find","pattern":"**/*.ts"} — find files by glob.
 - {"action":"ls","path":"src"} — list a directory.

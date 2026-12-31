@@ -13,8 +13,8 @@ import os from 'node:os';
 import { AbjectId, AbjectMessage, InterfaceId } from '../../core/types.js';
 import { Abject, DEFERRED_REPLY } from '../../core/abject.js';
 import { error as errorMsg, request } from '../../core/message.js';
-import { require as contractRequire } from '../../core/contracts.js';
-import { truncateTail, droppedNotice, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES } from '../../core/tool-output.js';
+import { require as contractRequire, invariant } from '../../core/contracts.js';
+import { truncateMiddle, DEFAULT_MIDDLE_TRUNCATE_CHARS } from '../../core/tool-output.js';
 import { Log } from '../../core/timed-log.js';
 import { isInsideAny } from '../../core/path-scope.js';
 import { analyzeCommand, isCredentialVarName } from '../../core/command-analysis.js';
@@ -50,47 +50,96 @@ const log = new Log('ShellExecutor');
  */
 const PERMISSION_WAIT_MS = 31 * 60 * 1000;
 
+export const DEFAULT_SHELL_TIMEOUT_MS = 30_000;
+export const MIN_SHELL_TIMEOUT_MS = 1_000;
+export const DEFAULT_SHELL_MAX_TIMEOUT_MS = 900_000;
+export const HARD_MAX_SHELL_TIMEOUT_MS = 86_400_000;
+
+export interface RetainedOutputInfo {
+  outputBytes: number;
+  droppedBytes?: number;
+  truncatedStreams: string[];
+  droppedLines: number;
+  outputLogPath?: string;
+  outputObjectId?: string;
+}
+
+function buildRetainedOutputHint(retained?: RetainedOutputInfo): string | undefined {
+  if (retained?.outputObjectId) {
+    const base = `Use read_output with id=${retained.outputObjectId}, offset=0, length=30000`;
+    return retained.outputLogPath ? `${base} (full log: ${retained.outputLogPath})` : base;
+  }
+  if (retained?.outputLogPath) {
+    return `Full output saved at ${retained.outputLogPath}`;
+  }
+  return undefined;
+}
+
 /**
- * Bound a command's output to the shared truncation contract.
+ * Bound a command's output using middle-truncation (head + tail, 40K chars by
+ * default) with a retained output pointer for paging the full stream.
  *
- * stderr is budgeted first and stdout gets what is left, because when a build
- * fails the diagnostics are on stderr and the 40,000 lines of progress chatter
- * on stdout are what you can afford to lose.
+ * On non-zero exit codes, stderr is budgeted first so build/test diagnostics
+ * survive ahead of stdout chatter while still leaving stdout a usable window.
+ * On zero exit codes, stdout is budgeted first while preserving a stderr window.
  */
-function boundOutput(stdout: string, stderr: string, exitCode: number, retained?: { outputBytes: number; truncatedStreams: string[]; droppedLines: number }): ExecResult {
+export function boundOutput(
+  stdout: string,
+  stderr: string,
+  exitCode: number,
+  retained?: RetainedOutputInfo,
+  maxChars: number = DEFAULT_MIDDLE_TRUNCATE_CHARS,
+): ExecResult {
   const totalBytes = retained?.outputBytes ?? Buffer.byteLength(stdout, 'utf-8') + Buffer.byteLength(stderr, 'utf-8');
+  const budget = Math.max(0, Math.floor(maxChars));
+  const floorCap = Math.min(4_000, Math.floor(budget * 0.2));
+  const pointerHint = buildRetainedOutputHint(retained);
 
-  const errT = truncateTail(stderr, {
-    maxLines: DEFAULT_MAX_LINES,
-    maxBytes: DEFAULT_MAX_BYTES,
-  });
-  const remainingBytes = Math.max(0, DEFAULT_MAX_BYTES - Buffer.byteLength(errT.content, 'utf-8'));
-  const remainingLines = Math.max(0, DEFAULT_MAX_LINES - errT.outputLines);
-  const outT = truncateTail(stdout, {
-    // Always leave a usable window for stdout even when stderr filled the budget:
-    // a caller that sees nothing at all cannot tell a quiet success from a flood.
-    maxLines: Math.max(200, remainingLines),
-    maxBytes: Math.max(8 * 1024, remainingBytes),
-  });
+  let outT;
+  let errT;
+  if (exitCode !== 0) {
+    const stdoutFloor = stdout.length > 0 ? Math.min(stdout.length, floorCap) : 0;
+    const errBudget = Math.max(0, budget - stdoutFloor);
+    errT = truncateMiddle(stderr, { maxChars: errBudget, pointerHint });
+    const errUsed = Math.min(stderr.length, errBudget);
+    const outBudget = Math.max(0, budget - errUsed);
+    outT = truncateMiddle(stdout, { maxChars: outBudget, pointerHint });
+  } else {
+    const stderrFloor = stderr.length > 0 ? Math.min(stderr.length, floorCap) : 0;
+    const outBudget = Math.max(0, budget - stderrFloor);
+    outT = truncateMiddle(stdout, { maxChars: outBudget, pointerHint });
+    const outUsed = Math.min(stdout.length, outBudget);
+    const errBudget = Math.max(0, budget - outUsed);
+    errT = truncateMiddle(stderr, { maxChars: errBudget, pointerHint });
+  }
 
-  const errTruncated = errT.truncated || retained?.truncatedStreams.includes('stderr');
-  const outTruncated = outT.truncated || retained?.truncatedStreams.includes('stdout');
+  const errTruncated = errT.truncated || !!retained?.truncatedStreams.includes('stderr');
+  const outTruncated = outT.truncated || !!retained?.truncatedStreams.includes('stdout');
   if (!errTruncated && !outTruncated) {
-    return { stdout, stderr, exitCode };
+    return {
+      stdout,
+      stderr,
+      exitCode,
+      truncationMode: 'none',
+      ...(retained?.outputLogPath ? { outputLogPath: retained.outputLogPath } : {}),
+    };
   }
 
   const stream: 'stdout' | 'stderr' | 'both' =
     errTruncated && outTruncated ? 'both' : errTruncated ? 'stderr' : 'stdout';
 
   return {
-    stdout: outT.truncated ? droppedNotice(outT) + outT.content : outT.content,
-    stderr: errT.truncated ? droppedNotice(errT) + errT.content : errT.content,
+    stdout: outT.text,
+    stderr: errT.text,
     exitCode,
     truncated: {
       stream,
-      droppedLines: (retained?.droppedLines ?? 0) + (outT.totalLines - outT.outputLines) + (errT.totalLines - errT.outputLines),
+      droppedLines: (retained?.droppedLines ?? 0) + outT.droppedLines + errT.droppedLines,
       totalBytes,
     },
+    truncationMode: 'middle',
+    ...(pointerHint ? { retainedOutputHint: pointerHint } : {}),
+    ...(retained?.outputLogPath ? { outputLogPath: retained.outputLogPath } : {}),
   };
 }
 const SHELL_INTERFACE: InterfaceId = 'abjects:shell';
@@ -125,16 +174,30 @@ export interface ExecResult {
   stderr: string;
   exitCode: number;
   /**
-   * Set when output was too large to return whole. The kept text is the TAIL,
-   * because a build or test run puts the part you need at the bottom.
+   * Set when output was too large to return whole. Kept text uses middle
+   * truncation (head + tail) with a pointer to the full retained output.
    */
   truncated?: {
     stream: 'stdout' | 'stderr' | 'both';
-    /** Lines dropped off the front, across both streams. */
+    /** Lines dropped across both streams. */
     droppedLines: number;
     /** Original size, so the caller can say how much it is not seeing. */
     totalBytes: number;
   };
+  /** Effective per-command timeout in milliseconds after policy clamping. */
+  effectiveTimeoutMs?: number;
+  /** True when the requested (or default) timeout was clamped by policy. */
+  timeoutClamped?: boolean;
+  /** Truncation strategy applied to returned stdout/stderr. */
+  truncationMode?: 'none' | 'middle' | 'tail';
+  /** Actionable hint for paging the full retained output. */
+  retainedOutputHint?: string;
+  /** Path to the lossless on-disk output log when available. */
+  outputLogPath?: string;
+  /** RunningProcess handle retaining full output for read_output paging. */
+  outputObjectId?: AbjectId;
+  /** Permission decision receipt for the executed command. */
+  permission?: PermissionReceipt;
 }
 
 export class ShellExecutor extends Abject {
@@ -142,6 +205,7 @@ export class ShellExecutor extends Abject {
   private deniedCommands?: Set<string>;
   private allowedPaths?: string[];
   private defaultTimeout: number;
+  private maxTimeoutMs: number;
   /** If true, all command execution is blocked. */
   private shellDisabled = false;
   /**
@@ -264,6 +328,7 @@ export class ShellExecutor extends Abject {
     deniedCommands?: string[];
     allowedPaths?: string[];
     defaultTimeout?: number;
+    maxTimeoutMs?: number;
   }) {
     super({
       manifest: {
@@ -286,7 +351,7 @@ export class ShellExecutor extends Abject {
                 { name: 'args', type: { kind: 'array', elementType: { kind: 'primitive', primitive: 'string' } }, description: 'Command arguments', optional: true },
                 { name: 'cwd', type: { kind: 'primitive', primitive: 'string' }, description: 'Working directory', optional: true },
                 { name: 'env', type: { kind: 'object', properties: {} }, description: 'Environment variables to set', optional: true },
-                { name: 'timeout', type: { kind: 'primitive', primitive: 'number' }, description: 'Timeout in milliseconds', optional: true },
+                { name: 'timeout', type: { kind: 'primitive', primitive: 'number' }, description: 'Timeout in milliseconds (clamped to [1000, maxTimeoutMs])', optional: true },
                 { name: 'shell', type: { kind: 'primitive', primitive: 'boolean' }, description: 'Run through system shell (enables pipes, globs)', optional: true },
               ],
               returns: {
@@ -295,6 +360,11 @@ export class ShellExecutor extends Abject {
                   stdout: { kind: 'primitive', primitive: 'string' },
                   stderr: { kind: 'primitive', primitive: 'string' },
                   exitCode: { kind: 'primitive', primitive: 'number' },
+                  effectiveTimeoutMs: { kind: 'primitive', primitive: 'number' },
+                  timeoutClamped: { kind: 'primitive', primitive: 'boolean' },
+                  truncationMode: { kind: 'primitive', primitive: 'string' },
+                  retainedOutputHint: { kind: 'primitive', primitive: 'string' },
+                  outputLogPath: { kind: 'primitive', primitive: 'string' },
                 },
               },
             },
@@ -330,6 +400,7 @@ export class ShellExecutor extends Abject {
                 { name: 'allowedCommands', type: { kind: 'array', elementType: { kind: 'primitive', primitive: 'string' } }, description: 'Commands allowed to execute', optional: true },
                 { name: 'deniedCommands', type: { kind: 'array', elementType: { kind: 'primitive', primitive: 'string' } }, description: 'Commands denied from execution', optional: true },
                 { name: 'allowedPaths', type: { kind: 'array', elementType: { kind: 'primitive', primitive: 'string' } }, description: 'Allowed working directories', optional: true },
+                { name: 'maxTimeoutMs', type: { kind: 'primitive', primitive: 'number' }, description: 'Maximum per-command timeout in milliseconds (clamped to [1000, 86400000])', optional: true },
               ],
               returns: { kind: 'object', properties: { success: { kind: 'primitive', primitive: 'boolean' } } },
             },
@@ -350,9 +421,48 @@ export class ShellExecutor extends Abject {
     if (config?.allowedCommands) this.allowedCommands = new Set(config.allowedCommands);
     if (config?.deniedCommands) this.deniedCommands = new Set(config.deniedCommands);
     this.allowedPaths = config?.allowedPaths;
-    this.defaultTimeout = config?.defaultTimeout ?? 30000;
+    this.defaultTimeout = config?.defaultTimeout ?? DEFAULT_SHELL_TIMEOUT_MS;
+    const configuredMax = config?.maxTimeoutMs;
+    this.maxTimeoutMs = typeof configuredMax === 'number' && Number.isFinite(configuredMax)
+      ? Math.min(HARD_MAX_SHELL_TIMEOUT_MS, Math.max(MIN_SHELL_TIMEOUT_MS, Math.floor(configuredMax)))
+      : DEFAULT_SHELL_MAX_TIMEOUT_MS;
 
     this.setupHandlers();
+    this.checkInvariants();
+  }
+
+  protected override checkInvariants(): void {
+    super.checkInvariants();
+    invariant(Number.isFinite(this.defaultTimeout) && this.defaultTimeout > 0, 'ShellExecutor: defaultTimeout must be positive');
+    invariant(
+      Number.isFinite(this.maxTimeoutMs)
+        && this.maxTimeoutMs >= MIN_SHELL_TIMEOUT_MS
+        && this.maxTimeoutMs <= HARD_MAX_SHELL_TIMEOUT_MS,
+      'ShellExecutor: maxTimeoutMs out of range',
+    );
+  }
+
+  /**
+   * Resolve a per-command timeout against the active policy cap.
+   *
+   * When omitted, uses defaultTimeout (capped by maxTimeoutMs if policy was
+   * lowered below the default). When provided, requires a positive finite
+   * number and clamps to [MIN_SHELL_TIMEOUT_MS, maxTimeoutMs].
+   */
+  public resolveTimeout(requested?: number): { effectiveTimeoutMs: number; timeoutClamped: boolean } {
+    if (requested === undefined) {
+      const effectiveTimeoutMs = Math.min(this.defaultTimeout, this.maxTimeoutMs);
+      return { effectiveTimeoutMs, timeoutClamped: effectiveTimeoutMs !== this.defaultTimeout };
+    }
+    contractRequire(
+      typeof requested === 'number' && Number.isFinite(requested) && requested > 0,
+      'timeout must be a positive finite number',
+    );
+    const effectiveTimeoutMs = Math.min(
+      this.maxTimeoutMs,
+      Math.max(MIN_SHELL_TIMEOUT_MS, Math.floor(requested)),
+    );
+    return { effectiveTimeoutMs, timeoutClamped: effectiveTimeoutMs !== requested };
   }
 
   private setupHandlers(): void {
@@ -374,11 +484,12 @@ export class ShellExecutor extends Abject {
       if (this.permissionsAuthorityId && msg.routing.from !== this.permissionsAuthorityId) {
         return { success: false, error: 'Unauthorized: only the permissions authority can update permissions' };
       }
-      const { enabled, allowedCommands, deniedCommands, allowedPaths } = msg.payload as {
+      const { enabled, allowedCommands, deniedCommands, allowedPaths, maxTimeoutMs } = msg.payload as {
         enabled?: boolean;
         allowedCommands?: string[];
         deniedCommands?: string[];
         allowedPaths?: string[];
+        maxTimeoutMs?: number;
       };
       if (enabled !== undefined) this.shellDisabled = !enabled;
       if (allowedCommands !== undefined) {
@@ -390,6 +501,13 @@ export class ShellExecutor extends Abject {
       if (allowedPaths !== undefined) {
         this.allowedPaths = allowedPaths.length > 0 ? allowedPaths : undefined;
       }
+      if (typeof maxTimeoutMs === 'number' && Number.isFinite(maxTimeoutMs)) {
+        this.maxTimeoutMs = Math.min(
+          HARD_MAX_SHELL_TIMEOUT_MS,
+          Math.max(MIN_SHELL_TIMEOUT_MS, Math.floor(maxTimeoutMs)),
+        );
+      }
+      this.checkInvariants();
       return { success: true };
     });
 
@@ -475,8 +593,16 @@ export class ShellExecutor extends Abject {
 
     this.on('start', async (msg: AbjectMessage) => {
       const context = await this.capabilityCaller(msg);
-      const child = await this.startProcess({ ...(msg.payload as ExecRequest), taskId: context.taskId, grantId: context.grantId }, context.callerId);
-      return { processId: child.id, permission: this.running.get(child.id)?.permission };
+      const { child, effectiveTimeoutMs, timeoutClamped } = await this.startProcess(
+        { ...(msg.payload as ExecRequest), taskId: context.taskId, grantId: context.grantId },
+        context.callerId,
+      );
+      return {
+        processId: child.id,
+        permission: this.running.get(child.id)?.permission,
+        effectiveTimeoutMs,
+        timeoutClamped,
+      };
     });
     this.on('stopTaskProcesses', async (msg: AbjectMessage) => {
       const { taskId } = msg.payload as { taskId: string };
@@ -513,19 +639,42 @@ export class ShellExecutor extends Abject {
   }
 
   private async executeCommand(req: ExecRequest, callerId?: AbjectId): Promise<ExecResult> {
-    const child = await this.startProcess(req, callerId ?? this.id);
-    const result = await this.request<{ stdout: string; stderr: string; exitCode: number; outputBytes: number; truncatedStreams: string[]; droppedLines: number }>(request(this.id, child.id, 'wait', {}), (req.timeout ?? this.defaultTimeout) + 30000);
-    return { ...boundOutput(result.stdout, result.stderr, result.exitCode, result), outputObjectId: child.id, permission: this.running.get(child.id)?.permission } as ExecResult;
+    const { child, effectiveTimeoutMs, timeoutClamped } = await this.startProcess(
+      req,
+      callerId ?? this.id,
+      { previewBytes: 0 },
+    );
+    const result = await this.request<{
+      stdout: string;
+      stderr: string;
+      exitCode: number;
+      outputBytes: number;
+      droppedBytes?: number;
+      truncatedStreams: string[];
+      droppedLines: number;
+      outputLogPath?: string;
+    }>(request(this.id, child.id, 'wait', {}), effectiveTimeoutMs + 30000);
+    return {
+      ...boundOutput(result.stdout, result.stderr, result.exitCode, { ...result, outputObjectId: child.id }),
+      outputObjectId: child.id,
+      permission: this.running.get(child.id)?.permission,
+      effectiveTimeoutMs,
+      timeoutClamped,
+    };
   }
 
-  private async startProcess(req: ExecRequest, callerId: AbjectId): Promise<RunningProcess> {
+  private async startProcess(
+    req: ExecRequest,
+    callerId: AbjectId,
+    opts?: { previewBytes?: number },
+  ): Promise<{ child: RunningProcess; effectiveTimeoutMs: number; timeoutClamped: boolean }> {
     if (this.shellDisabled) throw new Error('Shell execution is disabled. Enable it in Settings > Permissions.');
     contractRequire(typeof req.command === 'string' && req.command.length > 0, 'command must be a non-empty string');
     log.info(`exec: ${req.command.slice(0, 120)}${req.command.length > 120 ? '...' : ''} (shell=${!!req.shell}, cwd=${req.cwd ?? 'default'})`);
 
     const command = req.command;
     const args = req.args ?? [];
-    const timeout = req.timeout ?? this.defaultTimeout;
+    const { effectiveTimeoutMs, timeoutClamped } = this.resolveTimeout(req.timeout);
     const cwd = await physicalPath(req.cwd ?? this.defaultCwds.get(callerId) ?? process.cwd());
 
     // Validate command (may prompt user)
@@ -553,15 +702,26 @@ export class ShellExecutor extends Abject {
       : process.env;
     const env = { ...baseEnv, ...this.skillEnv, ...req.env };
 
-    const child = new RunningProcess({ command, args, shell: req.shell, cwd, env, timeout, owner: callerId, supervisor: this.id, taskId: req.taskId });
+    const child = new RunningProcess({
+      command,
+      args,
+      shell: req.shell,
+      cwd,
+      env,
+      timeout: effectiveTimeoutMs,
+      owner: callerId,
+      supervisor: this.id,
+      taskId: req.taskId,
+      ...(opts?.previewBytes !== undefined ? { previewBytes: opts.previewBytes } : {}),
+    });
     await child.init(this.bus, this.id);
     this.running.set(child.id, { owner: callerId, taskId: req.taskId, permission, child });
     // Output remains inspectable after completion; retire it after an hour.
-    void this.request(request(this.id, child.id, 'wait', {}), timeout + 30000).finally(() => {
+    void this.request(request(this.id, child.id, 'wait', {}), effectiveTimeoutMs + 30000).finally(() => {
       const retention = setTimeout(() => { this.running.delete(child.id); void child.stop(); }, 3600000);
       retention.unref?.();
     }).catch(() => {});
-    return child;
+    return { child, effectiveTimeoutMs, timeoutClamped };
   }
 
   private async validateCommand(
@@ -713,10 +873,11 @@ export class ShellExecutor extends Abject {
       `  // Later execs that omit cwd run there. Scoped to you alone.`,
       ``,
       `### Output size`,
-      `  Output is bounded (${DEFAULT_MAX_LINES} lines / ${DEFAULT_MAX_BYTES / 1024}KB). The TAIL is kept, since a`,
-      `  failing build puts its diagnostics at the end. stderr is budgeted first.`,
-      `  A bounded result carries { truncated: { stream, droppedLines, totalBytes } }.`,
-      `  Narrow the command (grep, tail, --quiet) rather than asking for more.`,
+      `  Output is middle-truncated to ${DEFAULT_MIDDLE_TRUNCATE_CHARS} chars (head + tail kept;`,
+      `  stderr prioritized on non-zero exit, stdout on exit 0), with full output retained`,
+      `  on disk via outputObjectId (readOutput) / outputLogPath when truncated.`,
+      `  A bounded result carries { truncationMode: 'middle', truncated, retainedOutputHint, outputObjectId?, outputLogPath? }.`,
+      `  Narrow the command (grep, tail, --quiet) or page retained output via readOutput.`,
       ``,
       `### Shell mode (pipes, globs)`,
       `  const result = await this.call(this.dep('ShellExecutor'), 'exec', {`,
