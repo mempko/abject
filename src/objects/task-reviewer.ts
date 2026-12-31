@@ -3127,7 +3127,7 @@ My work is internal maintenance of this workspace's memory. When invited to cont
 
   private async fetchTranscript(taskId: string): Promise<TranscriptResponse | null> {
     const record = await this.request<TranscriptResponse | null>(
-      request(this.id, this.agentAbjectId!, 'getTaskTranscript', { taskId }),
+      request(this.id, this.agentAbjectId!, 'getTaskTranscript', { taskId, lossless: true }),
       10000,
     ).catch(() => null);
     // A private task's transcript is never reviewed.

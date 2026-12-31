@@ -32,6 +32,15 @@ import {
 } from '../core/contracts.js';
 import type { JobResult } from './job-manager.js';
 import { classifyPatternPriority } from './prompt-diet.js';
+import {
+  TaskTelemetryAccumulator,
+  type TaskTelemetrySnapshot,
+  type TurnTelemetrySample,
+} from './agent-cache-telemetry.js';
+import {
+  TaskTraceArchive,
+  TraceArchiveStore,
+} from './trace-archive.js';
 import { PROFILE_TAG } from '../core/knowledge.js';
 import type { EntryEvidence } from '../core/learning.js';
 import { confidenceOf, contextKey, isReadOperation, type Confidence } from '../core/surprise.js';
@@ -331,6 +340,10 @@ export interface AgentTaskState {
   extensionsGranted?: number;
   /** Reparse retries taken so far; the first FREE_REPARSE_STEPS of them do not consume step budget. */
   reparseCount?: number;
+  /** Latest per-task token/cache/cost/elapsed telemetry snapshot. */
+  telemetry?: TaskTelemetrySnapshot;
+  /** Compact single-line resource footer formatted from telemetry. */
+  resourceFooter?: string;
 }
 
 export interface AgentTaskOptions {
@@ -482,7 +495,14 @@ interface LLMThinkResult {
   content: string;
   stopReason?: string;
   execution?: ExecutionProvenance;
-  usage?: { inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number };
+  usage?: {
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens?: number;
+    cacheWriteTokens?: number;
+    reasoningTokens?: number;
+    costUsd?: number;
+  };
 }
 
 /**
@@ -677,6 +697,8 @@ interface TaskEntry {
   contextAnchor?: ContextAnchor;
   /** Actions 2..N from a multi-action LLM response, drained in order by the thinking phase without an LLM round-trip between them. Replaced on every parse; discarded on failure or max-steps. */
   pendingActions?: AgentAction[];
+  /** Per-task token, prompt-cache, cost, and wall-time telemetry accumulator. */
+  telemetry?: TaskTelemetryAccumulator;
 }
 
 /**
@@ -1122,6 +1144,7 @@ export class AgentAbject extends Abject {
   private registeredAgents = new Map<AbjectId, RegisteredAgent>();
   private taskEntries = new Map<string, TaskEntry>();
   private taskOrder: string[] = [];
+  private traceArchives = new TraceArchiveStore();
 
   /** Last time we forwarded a low-level progress signal as GoalManager.updateProgress per goal. */
   private lastGoalProgressTs = new Map<string, number>();
@@ -1386,6 +1409,7 @@ export class AgentAbject extends Abject {
               description: 'Fetch a finished task\'s full record for post-task review: the flattened LLM conversation, outcome, which knowledge entries were injected at init, and the prediction ledger (what the agent said it expected before each action, paired with what happened). Only terminal (done/error) tasks have a stable transcript.',
               parameters: [
                 { name: 'taskId', type: { kind: 'primitive', primitive: 'string' }, description: 'Task ID' },
+                { name: 'lossless', type: { kind: 'primitive', primitive: 'boolean' }, description: 'When true, return the unpruned lossless transcript from the trace archive when available', optional: true },
               ],
               returns: { kind: 'object', properties: {
                 taskId: { kind: 'primitive', primitive: 'string' },
@@ -2232,7 +2256,7 @@ The registered object must implement these handlers to participate in the agent 
           goalId: current.goalId, dispatchTupleId: stored.dispatchTupleId, parentTaskId: current.parentId, predictions: stored.predictions, injectedKnowledge: stored.injectedKnowledge, patternSelections: stored.patternSelections,
           knowledgeLabels: stored.knowledgeLabels, readOnly: stored.readOnly === true ? true : undefined,
           knowledgeScopes: stored.knowledgeScopes, refreshKnowledgePrompt: stored.refreshKnowledgePrompt,
-          payloads: stored.payloads, archivedPayloads: stored.archivedPayloads, payloadSeq: stored.payloadSeq, pendingPrediction: undefined, goalNotes: stored.goalNotes, goalNotesShown: stored.goalNotesShown, sessionId: p.id, sessionRevision: resumed.session.revision };
+          payloads: stored.payloads, archivedPayloads: stored.archivedPayloads, payloadSeq: stored.payloadSeq, pendingPrediction: undefined, goalNotes: stored.goalNotes, goalNotesShown: stored.goalNotesShown, sessionId: p.id, sessionRevision: resumed.session.revision, telemetry: new TaskTelemetryAccumulator() };
         for (const child of stored.children ?? []) this.delegations.set(child.taskId,{...child,status:child.status==='done'?'done':'error',error:child.status==='done'?undefined:'Interrupted child: inspect its session before continuing'});
         this.taskEntries.set(taskId, entry); this.taskOrder.unshift(taskId);
         let queue = this.agentTaskQueues.get(agent.agentId);
@@ -2378,6 +2402,7 @@ The registered object must implement these handlers to participate in the agent 
         ...(queued?.data?.check === true || (msg.payload as { readOnly?: unknown }).readOnly === true
           || (delegation && this.taskEntries.get(delegation.parentTaskId)?.readOnly) ? { readOnly: true } : {}),
         ...(isPrivate ? { private: true } : {}),
+        telemetry: new TaskTelemetryAccumulator(),
       };
       if (isPrivate && goalId) this.privateGoals.add(goalId);
 
@@ -2590,6 +2615,7 @@ The registered object must implement these handlers to participate in the agent 
         ...(entry.readOnly ? { readOnly: true } : {}),
         // GoalManager admits a private task's jobs to its goal by this id.
         ...(entry.private ? { private: true, ...((entry.goalId ?? entry.incomingGoalId) ? { goalId: entry.goalId ?? entry.incomingGoalId } : {}) } : {}),
+        ...(sees ? this.telemetryFields(entry) : {}),
       };
     });
 
@@ -2611,18 +2637,26 @@ The registered object must implement these handlers to participate in the agent 
           step: e.state.step,
           goalId: e.goalId ?? null,
           ...(e.private ? { private: true } : {}),
+          ...this.telemetryFields(e),
         }));
     });
 
     // ── Post-task review support ──
     this.on('getTaskTranscript', async (msg: AbjectMessage) => {
-      const { taskId } = msg.payload as { taskId: string };
+      const { taskId, lossless } = msg.payload as { taskId: string; lossless?: boolean };
       const entry = this.taskEntries.get(taskId);
       // A terminal phase alone is not enough: a cancelled task's machine may
       // still be running (phase flipped mid-await). Only finished entries
       // have a stable transcript.
       if (!entry || !entry.finished) return null;
       if (!(await this.taskVisibility(msg)(entry))) return { taskId, private: true, error: PRIVATE_TASK_UNAVAILABLE };
+      const limit = this.transcriptLimit(entry);
+      const losslessTranscript = lossless === true
+        ? this.traceArchives.getLosslessTranscript(taskId, { maxChars: limit, includePruneEvents: true })
+        : undefined;
+      const transcript = losslessTranscript && losslessTranscript.length > 0
+        ? losslessTranscript
+        : flattenTranscript(entry.state.llmMessages, limit);
       return {
         taskId: entry.state.id,
         agentId: entry.agentId,
@@ -2637,7 +2671,9 @@ The registered object must implement these handlers to participate in the agent 
         knowledgeScopes: entry.knowledgeScopes,
         injectedKnowledge: entry.injectedKnowledge ?? [],
         predictions: entry.predictions ?? [],
-        transcript: flattenTranscript(entry.state.llmMessages, this.transcriptLimit(entry)),
+        transcript,
+        ...(lossless === true ? { lossless: Boolean(losslessTranscript && losslessTranscript.length > 0) } : {}),
+        ...this.telemetryFields(entry),
       };
     });
 
@@ -2666,6 +2702,7 @@ The registered object must implement these handlers to participate in the agent 
         return { released: false };
       }
       this.taskEntries.delete(taskId);
+      this.traceArchives.delete(taskId);
       const idx = this.taskOrder.indexOf(taskId);
       if (idx >= 0) this.taskOrder.splice(idx, 1);
       return { released: true };
@@ -3103,6 +3140,7 @@ The registered object must implement these handlers to participate in the agent 
       maxSteps: entry.state.maxSteps,
       phase: newPhase,
       action: entry.state.action?.action,
+      ...this.telemetryFields(entry),
     }));
 
     // Also emit a 'progress' event to ourselves so the base-class progress handler
@@ -3471,6 +3509,7 @@ The registered object must implement these handlers to participate in the agent 
       steps: entry.state.step, maxStepsReached: entry.state.step >= entry.state.maxSteps,
       stalled: entry.state.stalledOut === true,
       validationErrors, evidence: entry.acceptanceEvidence, lastAction: entry.state.action,
+      ...this.telemetryFields(entry),
     };
     entry.delivery = { id: resultPayload.deliveryId, destination: entry.callerId,
       destinationName: this.registeredAgents.get(entry.callerId)?.name,
@@ -3508,6 +3547,7 @@ The registered object must implement these handlers to participate in the agent 
         success,
         result: success ? entry.state.result : undefined,
         error: success ? undefined : entry.state.error,
+        ...this.telemetryFields(entry),
       });
     } catch (err) {
       log.warn(`changed(taskCompleted) failed for ${entry.state.id.slice(0, 8)}: ${err instanceof Error ? err.message : String(err)}`);
@@ -4665,7 +4705,7 @@ The registered object must implement these handlers to participate in the agent 
       this.appendVocabularyReminder(entry);
 
       this.llmId = await this.cachedDepOrThrow('LLM', this.llmId);
-      const llmResult = await this.request<{ content: string; execution?: ExecutionProvenance }>(
+      const llmResult = await this.request<LLMThinkResult>(
         request(this.id, this.llmId, 'complete', {
           messages: AgentAbject.forModel(task.llmMessages),
           onBehalfOf: this.registeredAgents.get(entry.agentId)?.name,
@@ -4692,6 +4732,7 @@ The registered object must implement these handlers to participate in the agent 
 
       task.execution = llmResult.execution;
       this.markConversationObserved(entry);
+      this.recordTurnTelemetry(entry, llmResult.usage, llmResult.execution?.model);
       task.llmMessages.push({ role: 'assistant', content: llmResult.content });
 
       const parsed = this.parseAction(entry, llmResult.content);
@@ -5467,6 +5508,19 @@ The registered object must implement these handlers to participate in the agent 
     // Initialize conversation if empty
     if (task.llmMessages.length === 0) {
       task.llmMessages = await this.initializeConversation(entry);
+      const systemBlocks = task.llmMessages
+        .filter(m => m.role === 'system')
+        .map((m, idx) => ({
+          key: `system-${idx}`,
+          stable: idx === 0,
+          content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
+        }));
+      if (systemBlocks.length > 0) {
+        this.traceArchiveFor(task)?.recordSystem({
+          blocks: systemBlocks,
+          ...(typeof task.task === 'string' ? { taskPrompt: task.task } : {}),
+        });
+      }
     }
 
     // Add observation
@@ -5549,6 +5603,7 @@ The registered object must implement these handlers to participate in the agent 
       task.execution = llmResult.execution;
       this.markConversationObserved(entry);
       this.anchorContext(entry, sent, llmResult.usage);
+      this.recordTurnTelemetry(entry, llmResult.usage, llmResult.execution?.model);
     } catch (err) {
       if (!isContextOverflowError(err)) throw err;
       // The budget estimate was wrong for this model — characters are only a
@@ -5589,6 +5644,17 @@ The registered object must implement these handlers to participate in the agent 
 
     // Add assistant response
     task.llmMessages.push({ role: 'assistant', content: llmResult.content });
+    this.traceArchiveFor(task)?.recordAssistant({
+      step: AgentAbject.traceStep(task.step),
+      content: llmResult.content ?? '',
+      ...(llmResult.usage || llmResult.execution?.model ? {
+        usage: {
+          ...(llmResult.usage?.inputTokens !== undefined ? { inputTokens: llmResult.usage.inputTokens } : {}),
+          ...(llmResult.usage?.outputTokens !== undefined ? { outputTokens: llmResult.usage.outputTokens } : {}),
+          ...(llmResult.execution?.model ? { model: llmResult.execution.model } : {}),
+        },
+      } : {}),
+    });
 
     // 'max_tokens'/'length' means the provider cut the response off
     // mid-generation, so even a parseable action carries incomplete content.
@@ -6231,6 +6297,11 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
         content,
         stepObservation,
       });
+      this.traceArchiveFor(task)?.recordObservation({
+        step: AgentAbject.traceStep(task.step),
+        content: task.observation ?? '',
+        phase: 'observe',
+      });
       entry.lastObservationLlmContent = undefined;
       return;
     }
@@ -6254,6 +6325,11 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
       role: 'user',
       content: `${header}\n${observation}`,
       stepObservation,
+    });
+    this.traceArchiveFor(task)?.recordObservation({
+      step: AgentAbject.traceStep(task.step),
+      content: `${header}\n${task.observation}`,
+      phase: 'observe',
     });
   }
 
@@ -7312,6 +7388,11 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
     } else {
       task.llmMessages.push({ role: 'user', content: `[Action Result]\n${resultStr}` });
     }
+    this.traceArchiveFor(task)?.recordObservation({
+      step: AgentAbject.traceStep(task.step),
+      content: `[Action Result]\n${resultStr}`,
+      phase: 'action_result',
+    });
   }
 
   /** Whole-conversation byte budget used when the routed model's context
@@ -7411,10 +7492,76 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
       entry.state.execution = result.execution;
       this.markConversationObserved(entry);
       this.anchorContext(entry, sent, result.usage);
+      this.recordTurnTelemetry(entry, result.usage, result.execution?.model);
       return result;
     } finally {
       this.streamingEntries.delete(retry.header.messageId);
     }
+  }
+
+  private recordTurnTelemetry(
+    entry: TaskEntry,
+    usage: LLMThinkResult['usage'],
+    model?: string,
+  ): void {
+    if (
+      !usage
+      || !Number.isFinite(usage.inputTokens)
+      || !Number.isFinite(usage.outputTokens)
+      || usage.inputTokens < 0
+      || usage.outputTokens < 0
+    ) {
+      return;
+    }
+    if (!entry.telemetry) {
+      entry.telemetry = new TaskTelemetryAccumulator();
+    }
+    const now = Date.now();
+    const sample: TurnTelemetrySample = {
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      ...(usage.cacheReadTokens !== undefined && Number.isFinite(usage.cacheReadTokens) && usage.cacheReadTokens >= 0
+        ? { cacheReadTokens: usage.cacheReadTokens }
+        : {}),
+      ...(usage.cacheWriteTokens !== undefined && Number.isFinite(usage.cacheWriteTokens) && usage.cacheWriteTokens >= 0
+        ? { cacheWriteTokens: usage.cacheWriteTokens }
+        : {}),
+      ...(usage.reasoningTokens !== undefined && Number.isFinite(usage.reasoningTokens) && usage.reasoningTokens >= 0
+        ? { reasoningTokens: usage.reasoningTokens }
+        : {}),
+      ...(usage.costUsd !== undefined && Number.isFinite(usage.costUsd) && usage.costUsd >= 0
+        ? { costUsd: usage.costUsd }
+        : {}),
+      ...(model ? { model } : {}),
+      timestampMs: now,
+    };
+    const snap = entry.telemetry.record(sample);
+    entry.state.telemetry = snap;
+    entry.state.resourceFooter = entry.telemetry.formatFooter(now);
+  }
+
+  private telemetryFields(
+    entry: TaskEntry,
+  ): { telemetry: TaskTelemetrySnapshot; resourceFooter: string } | Record<string, never> {
+    if (!entry.telemetry) return {};
+    const now = Date.now();
+    const telemetry = entry.telemetry.snapshot(now);
+    const resourceFooter = entry.telemetry.formatFooter(now);
+    entry.state.telemetry = telemetry;
+    entry.state.resourceFooter = resourceFooter;
+    return { telemetry, resourceFooter };
+  }
+
+  private traceArchiveFor(task: AgentTaskState): TaskTraceArchive | undefined {
+    return typeof task.id === 'string' && task.id.length > 0
+      ? this.traceArchives.getOrCreate(task.id)
+      : undefined;
+  }
+
+  private static traceStep(step: unknown): number {
+    return typeof step === 'number' && Number.isFinite(step) && step >= 0
+      ? Math.floor(step)
+      : 0;
   }
 
   /**
@@ -7593,6 +7740,12 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
         120000,
       );
       task.llmMessages = result.messages;
+      this.traceArchiveFor(task)?.recordCompaction({
+        step: AgentAbject.traceStep(task.step),
+        strategy: result.methods.length > 0 ? result.methods.join('+') : 'llm_compress',
+        ...(Number.isFinite(result.originalChars) ? { beforeTokens: Math.max(0, Math.ceil(result.originalChars / 4)) } : {}),
+        ...(Number.isFinite(result.compressedChars) ? { afterTokens: Math.max(0, Math.ceil(result.compressedChars / 4)) } : {}),
+      });
       log.info(`trimConversation: compressed ${result.originalChars} → ${result.compressedChars} chars (${result.methods.join('+')})`);
     } catch (err) {
       // Compression unavailable (LLM gone, timeout) — losing raw history
@@ -7607,6 +7760,11 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
           { role: 'user', content: `[Earlier context dropped: ${dropped} messages elided to fit context budget]` },
           ...task.llmMessages.slice(middleEnd),
         ];
+        this.traceArchiveFor(task)?.recordCompaction({
+          step: AgentAbject.traceStep(task.step),
+          strategy: 'local_drop_middle',
+          archivedRange: { fromIndex: pinnedCount, toIndex: middleEnd },
+        });
       }
     }
 
@@ -8344,6 +8502,7 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
       // cancelled-but-still-running machine still touches its entry.
       if (e.finished) {
         this.taskEntries.delete(id);
+        this.traceArchives.delete(id);
         this.taskOrder.splice(i, 1);
         terminal--;
       }
@@ -8422,6 +8581,9 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
   }
 
   private checkTaskEntryInvariants(entry: TaskEntry): void {
+    if (entry.telemetry) {
+      entry.telemetry.checkInvariants();
+    }
     if (entry.payloadSeq !== undefined) {
       invariant(entry.payloadSeq >= 0, 'TaskEntry.payloadSeq must be non-negative');
     }
@@ -8473,6 +8635,7 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
 
   protected override checkInvariants(): void {
     super.checkInvariants();
+    this.traceArchives.checkInvariants();
     for (const entry of this.taskEntries.values()) {
       this.checkTaskEntryInvariants(entry);
     }
