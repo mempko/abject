@@ -51,6 +51,9 @@ export const DIALOG_KINDS: readonly DialogKind[] = ['confirm', 'prompt', 'option
 /** How long a conversation has to say whether it takes a question. */
 const CHAT_OFFER_MS = 5_000;
 
+/** Max recently closed dialogs retained for late pollDialog/awaitDialog callers. */
+const MAX_RETAINED_ANSWERS = 200;
+
 export interface DialogOption {
   id: string;
   label: string;
@@ -122,12 +125,52 @@ export interface DialogAnswer {
   via?: 'presenter' | 'responder' | 'chat';
 }
 
+export type DialogStatus = 'pending' | 'answered' | 'declined' | 'cancelled' | 'timed_out' | 'unknown';
+
+/** Immediate response from `openPrompt` when opening a non-blocking dialog. */
+export interface OpenPromptResult {
+  dialogId: string;
+  status: 'pending';
+  openedAt: number;
+}
+
+/** Non-blocking status snapshot from `pollDialog`. */
+export interface DialogPollResult extends DialogAnswer {
+  dialogId: string;
+  status: DialogStatus;
+  resolvedAt?: number;
+}
+
+/** Result from `awaitDialog`. Never fabricates consent on timeout, cancel, or unknown dialog. */
+export interface AwaitDialogResult extends DialogAnswer {
+  dialogId: string;
+  status: Exclude<DialogStatus, 'pending'>;
+  timedOut?: boolean;
+}
+
+interface DialogWaiter {
+  msg: AbjectMessage;
+  stopBeating: () => void;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+interface ResolvedDialog {
+  dialogId: string;
+  askedById: AbjectId;
+  status: 'answered' | 'declined' | 'cancelled';
+  answer: DialogAnswer;
+  resolvedAt: number;
+}
+
 interface PendingDialog {
   dialog: OpenDialog;
-  /** The asker's request, answered when the dialog closes. */
-  msg: AbjectMessage;
+  /** The blocking askPerson request, if opened via askPerson. Undefined for openPrompt. */
+  msg?: AbjectMessage;
   askedById: AbjectId;
-  stopBeating: () => void;
+  /** Heartbeat for blocking askPerson, if any. */
+  stopBeating?: () => void;
+  /** Active awaitDialog waiters for this dialog. */
+  waiters: DialogWaiter[];
 }
 
 /** The ids of every option an options dialog offers. */
@@ -152,6 +195,8 @@ export class DialogBroker extends Abject {
   private claimed = new Map<string, AbjectId>();
   /** Dialogs being offered to conversations; no window takes them until that settles. */
   private offering = new Set<string>();
+  /** Recently closed dialogs retained so late pollDialog/awaitDialog callers still read the outcome. */
+  private resolved = new Map<string, ResolvedDialog>();
 
   constructor() {
     super({
@@ -185,6 +230,60 @@ export class DialogBroker extends Abject {
                 confirmed: { kind: 'primitive', primitive: 'boolean' },
                 value: { kind: 'primitive', primitive: 'string' },
                 option: { kind: 'primitive', primitive: 'string' },
+              } },
+            },
+            {
+              name: 'openPrompt',
+              description: 'Open a question without blocking and return { dialogId, status: "pending", openedAt } immediately. Defaults kind to "prompt" when omitted. Use pollDialog or awaitDialog to retrieve the answer.',
+              parameters: [
+                { name: 'kind', type: { kind: 'primitive', primitive: 'string' }, description: 'confirm | prompt | options (defaults to prompt)', optional: true },
+                { name: 'title', type: { kind: 'primitive', primitive: 'string' }, description: 'Short title' },
+                { name: 'message', type: { kind: 'primitive', primitive: 'string' }, description: 'The question' },
+                { name: 'groups', type: { kind: 'array', elementType: { kind: 'object', properties: {} } }, description: 'options: [{ label, options: [{ id, label, tone? }] }]', optional: true },
+                { name: 'summary', type: { kind: 'primitive', primitive: 'string' }, description: 'options: what the resource does in everyday words, shown before it', optional: true },
+                { name: 'resource', type: { kind: 'primitive', primitive: 'string' }, description: 'options: what is being decided on', optional: true },
+                { name: 'taskId', type: { kind: 'primitive', primitive: 'string' }, description: 'Task the question belongs to', optional: true },
+                { name: 'goalId', type: { kind: 'primitive', primitive: 'string' }, description: 'prompt: the goal asking, so the conversation following it shows the question as a card', optional: true },
+                { name: 'choices', type: { kind: 'array', elementType: { kind: 'primitive', primitive: 'string' } }, description: 'prompt: two to four short answers the person can tap', optional: true },
+              ],
+              returns: { kind: 'object', properties: {
+                dialogId: { kind: 'primitive', primitive: 'string' },
+                status: { kind: 'primitive', primitive: 'string' },
+                openedAt: { kind: 'primitive', primitive: 'number' },
+              } },
+            },
+            {
+              name: 'awaitDialog',
+              description: 'Wait for an open dialog to resolve (asker only). Returns immediately if already resolved, or defers until answered, cancelled, or timeoutMs elapses without fabricating consent.',
+              parameters: [
+                { name: 'dialogId', type: { kind: 'primitive', primitive: 'string' }, description: 'Dialog id returned by openPrompt' },
+                { name: 'timeoutMs', type: { kind: 'primitive', primitive: 'number' }, description: 'Optional positive timeout in milliseconds', optional: true },
+                { name: 'cancelOnTimeout', type: { kind: 'primitive', primitive: 'boolean' }, description: 'Withdraw the open dialog if this wait times out (default false)', optional: true },
+              ],
+              returns: { kind: 'object', properties: {
+                dialogId: { kind: 'primitive', primitive: 'string' },
+                status: { kind: 'primitive', primitive: 'string' },
+                answered: { kind: 'primitive', primitive: 'boolean' },
+                confirmed: { kind: 'primitive', primitive: 'boolean' },
+                value: { kind: 'primitive', primitive: 'string' },
+                option: { kind: 'primitive', primitive: 'string' },
+                timedOut: { kind: 'primitive', primitive: 'boolean' },
+              } },
+            },
+            {
+              name: 'pollDialog',
+              description: 'Check the current status and outcome of a dialog without blocking (asker only).',
+              parameters: [
+                { name: 'dialogId', type: { kind: 'primitive', primitive: 'string' }, description: 'Dialog id returned by openPrompt' },
+              ],
+              returns: { kind: 'object', properties: {
+                dialogId: { kind: 'primitive', primitive: 'string' },
+                status: { kind: 'primitive', primitive: 'string' },
+                answered: { kind: 'primitive', primitive: 'boolean' },
+                confirmed: { kind: 'primitive', primitive: 'boolean' },
+                value: { kind: 'primitive', primitive: 'string' },
+                option: { kind: 'primitive', primitive: 'string' },
+                resolvedAt: { kind: 'primitive', primitive: 'number' },
               } },
             },
             {
@@ -267,6 +366,10 @@ export class DialogBroker extends Abject {
       invariant(this.open.has(dialogId), 'DialogBroker: a conversation is showing a dialog that is not open');
       invariant(this.chats.has(chat), 'DialogBroker: a conversation that is not watching shows a dialog');
     }
+    for (const dialogId of this.resolved.keys()) {
+      invariant(!this.open.has(dialogId), 'DialogBroker: a dialog cannot be both open and resolved');
+    }
+    invariant(this.resolved.size <= MAX_RETAINED_ANSWERS, 'DialogBroker: retained answers exceeded cap');
   }
 
   private setupHandlers(): void {
@@ -326,17 +429,112 @@ export class DialogBroker extends Abject {
 
     this.on('askPerson', (msg: AbjectMessage) => {
       const spec = this.validateSpec(msg.payload);
-      const dialogId = `dlg-${++this.counter}-${Date.now().toString(36)}`;
-      const dialog: OpenDialog = { ...spec, dialogId, openedAt: Date.now() };
       // The heartbeat is what lets the asker, and every caller stacked up
       // behind it, wait as long as the person does: their stall timers reset
       // on each beat, so they expire only if this object is gone.
       const stopBeating = this.awaitingHuman(`${spec.kind}: ${spec.title}`, spec.taskId);
-      this.open.set(dialogId, { dialog, msg, askedById: msg.routing.from, stopBeating });
-      // A goal's typed question goes to the conversation following the goal
-      // when one takes it; no window draws it while that is being settled.
-      if (spec.kind === 'prompt' && spec.goalId && this.chats.size > 0) this.offering.add(dialogId);
-      void this.announce(dialogId);
+      this.openDialog(spec, msg.routing.from, { msg, stopBeating });
+      return DEFERRED_REPLY;
+    });
+
+    this.on('openPrompt', (msg: AbjectMessage) => {
+      const raw = (msg.payload ?? {}) as Record<string, unknown>;
+      const spec = this.validateSpec(raw.kind === undefined ? { ...raw, kind: 'prompt' } : raw);
+      const dialog = this.openDialog(spec, msg.routing.from);
+      return {
+        dialogId: dialog.dialogId,
+        status: 'pending',
+        openedAt: dialog.openedAt,
+      } satisfies OpenPromptResult;
+    });
+
+    this.on('pollDialog', (msg: AbjectMessage) => {
+      const { dialogId } = (msg.payload ?? {}) as { dialogId?: string };
+      precondition(typeof dialogId === 'string' && dialogId.length > 0, 'dialogId required');
+      const retained = this.resolved.get(dialogId!);
+      if (retained) {
+        precondition(retained.askedById === msg.routing.from, 'Only the asker may inspect its dialog');
+        return {
+          dialogId: dialogId!,
+          status: retained.status,
+          ...retained.answer,
+          resolvedAt: retained.resolvedAt,
+        } satisfies DialogPollResult;
+      }
+      const pending = this.open.get(dialogId!);
+      if (pending) {
+        precondition(pending.askedById === msg.routing.from, 'Only the asker may inspect its dialog');
+        return {
+          dialogId: dialogId!,
+          status: 'pending',
+          answered: false,
+          confirmed: false,
+        } satisfies DialogPollResult;
+      }
+      return {
+        dialogId: dialogId!,
+        status: 'unknown',
+        answered: false,
+        confirmed: false,
+      } satisfies DialogPollResult;
+    });
+
+    this.on('awaitDialog', (msg: AbjectMessage) => {
+      const { dialogId, timeoutMs, cancelOnTimeout } = (msg.payload ?? {}) as {
+        dialogId?: string;
+        timeoutMs?: number;
+        cancelOnTimeout?: boolean;
+      };
+      precondition(typeof dialogId === 'string' && dialogId.length > 0, 'dialogId required');
+      if (timeoutMs !== undefined) {
+        precondition(
+          typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0,
+          'timeoutMs must be a positive finite number',
+        );
+      }
+      const retained = this.resolved.get(dialogId!);
+      if (retained) {
+        precondition(retained.askedById === msg.routing.from, 'Only the asker may await its dialog');
+        return {
+          dialogId: dialogId!,
+          status: retained.status,
+          ...retained.answer,
+        } satisfies AwaitDialogResult;
+      }
+      const pending = this.open.get(dialogId!);
+      if (!pending) {
+        return {
+          dialogId: dialogId!,
+          status: 'unknown',
+          answered: false,
+          confirmed: false,
+        } satisfies AwaitDialogResult;
+      }
+      precondition(pending.askedById === msg.routing.from, 'Only the asker may await its dialog');
+      const stopBeating = this.awaitingHuman(`${pending.dialog.kind}: ${pending.dialog.title}`, pending.dialog.taskId);
+      const waiter: DialogWaiter = { msg, stopBeating };
+      if (timeoutMs !== undefined) {
+        waiter.timer = setTimeout(() => {
+          const idx = pending.waiters.indexOf(waiter);
+          if (idx === -1) return;
+          pending.waiters.splice(idx, 1);
+          waiter.timer = undefined;
+          waiter.stopBeating();
+          if (cancelOnTimeout === true && this.open.has(dialogId!)) {
+            this.close(dialogId!, { answered: false, confirmed: false });
+          }
+          try {
+            this.sendDeferredReply(waiter.msg, {
+              dialogId: dialogId!,
+              status: 'timed_out',
+              answered: false,
+              confirmed: false,
+              timedOut: true,
+            } satisfies AwaitDialogResult);
+          } catch { /* bus gone */ }
+        }, timeoutMs);
+      }
+      pending.waiters.push(waiter);
       return DEFERRED_REPLY;
     });
 
@@ -346,7 +544,7 @@ export class DialogBroker extends Abject {
       const { dialogId, requestId } = (msg.payload ?? {}) as { dialogId?: string; requestId?: string };
       const found = dialogId
         ? (this.open.has(dialogId) ? dialogId : undefined)
-        : [...this.open.entries()].find(([, p]) => p.msg.header.messageId === requestId)?.[0];
+        : [...this.open.entries()].find(([, p]) => p.msg?.header.messageId === requestId)?.[0];
       const pending = found ? this.open.get(found) : undefined;
       if (!pending) return false;
       precondition(pending.askedById === msg.routing.from, 'Only the asker may withdraw its question');
@@ -488,6 +686,28 @@ export class DialogBroker extends Abject {
     }
   }
 
+  /** Register a new open dialog and announce it to surfaces without duplicating askPerson/openPrompt setup. */
+  private openDialog(
+    spec: DialogSpec,
+    askedById: AbjectId,
+    blocking?: { msg: AbjectMessage; stopBeating: () => void },
+  ): OpenDialog {
+    const dialogId = `dlg-${++this.counter}-${Date.now().toString(36)}`;
+    const dialog: OpenDialog = { ...spec, dialogId, openedAt: Date.now() };
+    this.open.set(dialogId, {
+      dialog,
+      msg: blocking?.msg,
+      askedById,
+      stopBeating: blocking?.stopBeating,
+      waiters: [],
+    });
+    // A goal's typed question goes to the conversation following the goal
+    // when one takes it; no window draws it while that is being settled.
+    if (spec.kind === 'prompt' && spec.goalId && this.chats.size > 0) this.offering.add(dialogId);
+    void this.announce(dialogId);
+    return dialog;
+  }
+
   /** Tell the remote surfaces, then hand the dialog to its presenter if free. */
   private async announce(dialogId: string): Promise<void> {
     const pending = this.open.get(dialogId);
@@ -540,8 +760,33 @@ export class DialogBroker extends Abject {
     const pending = this.open.get(dialogId);
     if (!pending) return;
     this.open.delete(dialogId);
-    pending.stopBeating();
-    this.sendDeferredReply(pending.msg, answer);
+    const status: ResolvedDialog['status'] = !answer.answered
+      ? 'cancelled'
+      : answer.confirmed
+        ? 'answered'
+        : 'declined';
+    this.resolved.set(dialogId, {
+      dialogId,
+      askedById: pending.askedById,
+      status,
+      answer,
+      resolvedAt: Date.now(),
+    });
+    while (this.resolved.size > MAX_RETAINED_ANSWERS) {
+      const oldest = this.resolved.keys().next().value;
+      if (oldest === undefined) break;
+      this.resolved.delete(oldest);
+    }
+    pending.stopBeating?.();
+    if (pending.msg) {
+      this.sendDeferredReply(pending.msg, answer);
+    }
+    const waiterResult: AwaitDialogResult = { dialogId, status, ...answer };
+    for (const waiter of pending.waiters.splice(0)) {
+      if (waiter.timer !== undefined) clearTimeout(waiter.timer);
+      waiter.stopBeating();
+      try { this.sendDeferredReply(waiter.msg, waiterResult); } catch { /* bus gone */ }
+    }
     log.info(`closed ${dialogId}: ${answer.answered ? (answer.confirmed ? `confirmed${answer.option ? ` (${answer.option})` : ''}` : 'declined') : 'withdrawn'}${answer.via ? ` via ${answer.via}` : ''}`);
 
     for (const responder of this.responders) {
@@ -577,12 +822,26 @@ export class DialogBroker extends Abject {
     for (const dialogId of [...this.open.keys()]) {
       const pending = this.open.get(dialogId)!;
       this.open.delete(dialogId);
-      pending.stopBeating();
-      try { this.sendDeferredReply(pending.msg, { answered: false, confirmed: false }); } catch { /* bus gone */ }
+      pending.stopBeating?.();
+      if (pending.msg) {
+        try { this.sendDeferredReply(pending.msg, { answered: false, confirmed: false }); } catch { /* bus gone */ }
+      }
+      const stoppedResult: AwaitDialogResult = {
+        dialogId,
+        status: 'cancelled',
+        answered: false,
+        confirmed: false,
+      };
+      for (const waiter of pending.waiters.splice(0)) {
+        if (waiter.timer !== undefined) clearTimeout(waiter.timer);
+        waiter.stopBeating();
+        try { this.sendDeferredReply(waiter.msg, stoppedResult); } catch { /* bus gone */ }
+      }
     }
     this.presenting.clear();
     this.claimed.clear();
     this.offering.clear();
+    this.resolved.clear();
   }
 
   protected override askPrompt(question: string): string {
@@ -591,13 +850,19 @@ export class DialogBroker extends Abject {
 Puts a question to the person and waits for the answer, however long that takes.
 The answer comes from the desktop, when there is one, or from a terminal.
 
-### Ask
+### Ask (blocking)
   const r = await call(await dep('DialogBroker'), 'askPerson', {
     kind: 'confirm', title: 'Delete the draft?', message: 'This cannot be undone.', destructive: true,
   });
   // r: { answered, confirmed }
   // kind 'prompt' returns the typed text in r.value;
   // kind 'options' takes groups: [{ label, options: [{ id, label }] }] and returns r.option.
+
+### Ask (non-blocking)
+  const opened = await call(await dep('DialogBroker'), 'openPrompt', { title: 'Question', message: 'Which branch?' });
+  // opened: { dialogId, status: 'pending', openedAt }
+  const status = await call(await dep('DialogBroker'), 'pollDialog', { dialogId: opened.dialogId });
+  const answer = await call(await dep('DialogBroker'), 'awaitDialog', { dialogId: opened.dialogId, timeoutMs: 30000 });
 
 Open dialogs right now: ${this.open.size}.`;
   }
