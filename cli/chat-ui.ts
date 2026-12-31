@@ -12,6 +12,7 @@
 import * as readline from 'node:readline';
 import {
   AbjectClient, PushedEvent, WorkspaceRow, ConversationRow, MessageEvent, DialogInfo, GoalTask,
+  SnapshotEntry, SnapshotRestoreResult, SnapshotDiffResult,
 } from './client.js';
 import { Screen, parseKeys, Key, Line, LineColor, TabInfo } from './tui.js';
 import { renderMarkdown, stripAnsi } from './markdown.js';
@@ -47,6 +48,10 @@ function helpLines(p: string): string[] {
     '  /ws               list workspaces',
     '  /ws <n|name>      set the active workspace (what the desktop shows)',
     '  /ws new <name>    create a workspace',
+    '  /undo             restore the latest workspace snapshot',
+    '  /undo list [proj] list workspace snapshots',
+    '  /undo diff <id> [proj]  show diffstat and diff for a snapshot',
+    '  /undo <id> [proj] restore a specific workspace snapshot',
     `  /quit             exit             (also ${P} d, or double Ctrl+C)`,
     `anything else is sent to the active chat. ${P} c opens the chat picker,`,
     `${P} ${P} jumps to line start. Set ABJECT_PREFIX=ctrl+x (etc.) to change the prefix.`,
@@ -54,6 +59,130 @@ function helpLines(p: string): string[] {
     'type into the input line. Toasts show briefly in the top bar.',
     ...SETTINGS_HELP,
   ];
+}
+
+export type UndoCommand =
+  | { kind: 'restore'; snapshotId?: string; project?: string }
+  | { kind: 'list'; project?: string }
+  | { kind: 'diff'; snapshotId: string; project?: string }
+  | { kind: 'error'; message: string };
+
+export type UndoClient = Pick<
+  AbjectClient,
+  'listWorkspaceSnapshots' | 'undoWorkspaceSnapshot' | 'diffWorkspaceSnapshot'
+>;
+
+/** Parse arguments after `/undo` into a structured command. */
+export function parseUndoArgs(rawArgs: string[]): UndoCommand {
+  const args = rawArgs.map(a => a.trim()).filter(Boolean);
+  if (args.length === 0) return { kind: 'restore' };
+  if (args[0] === 'list') {
+    const project = args.slice(1).join(' ').trim() || undefined;
+    return project ? { kind: 'list', project } : { kind: 'list' };
+  }
+  if (args[0] === 'diff') {
+    if (!args[1]) return { kind: 'error', message: 'usage: /undo diff <id> [project]' };
+    const project = args.slice(2).join(' ').trim() || undefined;
+    return project
+      ? { kind: 'diff', snapshotId: args[1], project }
+      : { kind: 'diff', snapshotId: args[1] };
+  }
+  const project = args.slice(1).join(' ').trim() || undefined;
+  return project
+    ? { kind: 'restore', snapshotId: args[0], project }
+    : { kind: 'restore', snapshotId: args[0] };
+}
+
+function formatSnapshotTime(createdAt: number): string {
+  const d = new Date(createdAt);
+  return Number.isNaN(d.getTime()) ? String(createdAt) : d.toISOString().replace('T', ' ').slice(0, 19);
+}
+
+export function formatSnapshotList(entries: SnapshotEntry[]): Line[] {
+  if (entries.length === 0) return [{ text: 'no snapshots found', color: 'dim' }];
+  return [
+    { text: 'workspace snapshots:', color: 'bold' },
+    ...entries.map((e, i) => {
+      const filesLabel = e.changedFiles === 1 ? 'file' : 'files';
+      const proj = e.projectName ? `  (${e.projectName})` : '';
+      const note = e.note ? `  ${e.note}` : '';
+      return {
+        text: `  ${i + 1}. ${e.id}  ${formatSnapshotTime(e.createdAt)}  [${e.kind}]  ${e.changedFiles} ${filesLabel}${proj}${note}`,
+        color: 'normal' as LineColor,
+      };
+    }),
+  ];
+}
+
+export function formatUndoRestore(result: SnapshotRestoreResult): Line[] {
+  const lines: Line[] = [
+    {
+      text: `restored snapshot ${result.restoredId} (${result.restoredFiles} restored, ${result.removedFiles} removed)`,
+      color: 'green',
+    },
+  ];
+  if (result.preUndoSnapshotId) {
+    lines.push({
+      text: `safety snapshot saved: ${result.preUndoSnapshotId} (run /undo ${result.preUndoSnapshotId} to reverse)`,
+      color: 'dim',
+    });
+  }
+  return lines;
+}
+
+export function formatSnapshotDiff(result: SnapshotDiffResult): Line[] {
+  const lines: Line[] = [{ text: `diff for snapshot ${result.snapshotId}:`, color: 'bold' }];
+  if (result.stat.trim()) {
+    for (const l of result.stat.trimEnd().split('\n')) {
+      lines.push({ text: l, color: 'dim' });
+    }
+  }
+  if (result.diff.trim()) {
+    for (const l of result.diff.trimEnd().split('\n')) {
+      const color: LineColor =
+        l.startsWith('+++') || l.startsWith('---') ? 'bold' :
+        l.startsWith('@@') ? 'cyan' :
+        l.startsWith('+') ? 'green' :
+        l.startsWith('-') ? 'red' : 'normal';
+      lines.push({ text: l, color });
+    }
+  } else if (!result.stat.trim()) {
+    lines.push({ text: '(no differences)', color: 'dim' });
+  }
+  return lines;
+}
+
+export async function runUndoCommand(
+  client: UndoClient,
+  workspaceId: string,
+  args: string[],
+): Promise<Line[]> {
+  const parsed = parseUndoArgs(args);
+  switch (parsed.kind) {
+    case 'error':
+      return [{ text: parsed.message, color: 'yellow' }];
+    case 'list': {
+      const entries = await client.listWorkspaceSnapshots(
+        workspaceId,
+        parsed.project ? { project: parsed.project } : undefined,
+      );
+      return formatSnapshotList(entries);
+    }
+    case 'diff': {
+      const diff = await client.diffWorkspaceSnapshot(workspaceId, parsed.snapshotId, parsed.project);
+      return formatSnapshotDiff(diff);
+    }
+    case 'restore': {
+      const opts = (parsed.snapshotId || parsed.project)
+        ? {
+          ...(parsed.snapshotId ? { snapshotId: parsed.snapshotId } : {}),
+          ...(parsed.project ? { project: parsed.project } : {}),
+        }
+        : undefined;
+      const res = await client.undoWorkspaceSnapshot(workspaceId, opts);
+      return formatUndoRestore(res);
+    }
+  }
 }
 
 /** Parse ABJECT_PREFIX ("ctrl+a", "C-x", "^b") down to its letter; default 'a'. */
@@ -1239,6 +1368,12 @@ class TuiApp {
           this.note(`${name} is trusted${level ? ` at ${level}` : ''}`, 'green');
           break;
         }
+        case 'undo': {
+          if (!tab) break;
+          const lines = await runUndoCommand(this.client, tab.workspaceId, rest);
+          this.appendTo(tab, lines);
+          break;
+        }
         case 'quit':
         case 'exit':
           this.quit();
@@ -1650,6 +1785,13 @@ export async function runPlain(target: BackendTarget): Promise<void> {
           print({ text: client.describeMode(v), color: 'dim' });
         } else if (text === '/stop') {
           await client.goalControl('stopGoal', workspace!.id, conversationId!);
+        } else if (text === '/undo' || text.startsWith('/undo ')) {
+          if (!workspace) {
+            print({ text: 'no active workspace', color: 'yellow' });
+          } else {
+            const args = text.slice(5).trim().split(/\s+/).filter(Boolean);
+            for (const line of await runUndoCommand(client, workspace.id, args)) print(line);
+          }
         } else if (text === '/yes' || text === '/no' || text.startsWith('/answer ')) {
           if (!pendingDialog) {
             print({ text: 'no dialog waiting', color: 'yellow' });
@@ -1671,7 +1813,7 @@ export async function runPlain(target: BackendTarget): Promise<void> {
             pendingDialog = null;
           }
         } else if (text === '/help') {
-          print({ text: 'plain mode: /chats /open N /new [title] /private [title] /ws [n|name] /use N /stop /mode [name] /yes /no /answer <text> /quit; anything else is sent to the chat. /ws N sets the active workspace; /use N only retargets this REPL', color: 'dim' });
+          print({ text: 'plain mode: /chats /open N /new [title] /private [title] /ws [n|name] /use N /stop /mode [name] /undo [list|diff <id>|<id>] [project] /yes /no /answer <text> /quit; anything else is sent to the chat. /ws N sets the active workspace; /use N only retargets this REPL', color: 'dim' });
           for (const line of SETTINGS_HELP.filter(l => !l.includes('/settings'))) print({ text: line, color: 'dim' });
         } else if (text.startsWith('/') && isSettingsCommand(text.slice(1).split(/\s+/)[0])) {
           const [cmd, ...args] = text.slice(1).split(/\s+/);

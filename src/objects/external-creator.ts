@@ -40,6 +40,7 @@ import { request, event } from '../core/message.js';
 import { require as precondition, invariant } from '../core/contracts.js';
 import type { AgentAction, AgentActionResult } from './agent-abject.js';
 import { bulkAwareResult, resultEcho } from './agent-abject.js';
+import { WorkspaceSnapshotManager } from './workspace-snapshots.js';
 import type { ExternalProject } from './external-project-registry.js';
 import { ALWAYS_PROTECTED, autonomyRank } from './external-project-registry.js';
 import type { FileEdit } from '../core/file-edit.js';
@@ -346,8 +347,9 @@ export class ExternalCreator extends Abject {
   private readonly operationTask = new AsyncLocalStorage<string>();
   private taskExtras = new Map<string, TaskExtra>();
   private _currentGoalId?: string;
+  private readonly snapshots: WorkspaceSnapshotManager;
 
-  constructor() {
+  constructor(opts?: { snapshotDataDir?: string }) {
     super({
       manifest: {
         name: 'ExternalCreator',
@@ -378,12 +380,50 @@ export class ExternalCreator extends Abject {
                 error: { kind: 'primitive', primitive: 'string' },
               }},
             },
+            {
+              name: 'listSnapshots',
+              description: 'List captured workspace snapshots for a registered external project',
+              parameters: [
+                { name: 'project', type: { kind: 'primitive', primitive: 'string' }, description: 'External project name or path', optional: true },
+                { name: 'limit', type: { kind: 'primitive', primitive: 'number' }, description: 'Maximum snapshots to return', optional: true },
+              ],
+              returns: { kind: 'array' },
+            },
+            {
+              name: 'undoSnapshot',
+              description: 'Restore a registered external project to a captured workspace snapshot',
+              parameters: [
+                { name: 'project', type: { kind: 'primitive', primitive: 'string' }, description: 'External project name or path', optional: true },
+                { name: 'snapshotId', type: { kind: 'primitive', primitive: 'string' }, description: 'Snapshot ID to restore (defaults to latest)', optional: true },
+              ],
+              returns: { kind: 'object', properties: {
+                restoredId: { kind: 'primitive', primitive: 'string' },
+                restoredFiles: { kind: 'primitive', primitive: 'number' },
+                removedFiles: { kind: 'primitive', primitive: 'number' },
+              }},
+            },
+            {
+              name: 'diffSnapshot',
+              description: 'Diff a captured workspace snapshot against the current working tree',
+              parameters: [
+                { name: 'snapshotId', type: { kind: 'primitive', primitive: 'string' }, description: 'Snapshot ID to diff' },
+                { name: 'project', type: { kind: 'primitive', primitive: 'string' }, description: 'External project name or path', optional: true },
+              ],
+              returns: { kind: 'object', properties: {
+                snapshotId: { kind: 'primitive', primitive: 'string' },
+                stat: { kind: 'primitive', primitive: 'string' },
+                diff: { kind: 'primitive', primitive: 'string' },
+              }},
+            },
           ],
         },
         tags: ['system', 'agent', 'external', 'files'],
       },
     });
 
+    this.snapshots = new WorkspaceSnapshotManager(
+      opts?.snapshotDataDir ? { dataDir: opts.snapshotDataDir } : undefined,
+    );
     this.setupHandlers();
   }
 
@@ -1545,6 +1585,7 @@ clean result I did not observe.`;
     if (instructions) return { success: false, error: `Read these instructions before resubmitting the mutation. No file was changed.\n${instructions}` };
 
     const siblingNote = await this.siblingNoteFor(extra, abs);
+    await this.capturePreMutationSnapshot(extra, 'write', abs);
     await this.rememberPreImage(extra, abs);
     this.taintVerifyBaseline(extra);
     const fs = await this.hostFs();
@@ -1567,6 +1608,7 @@ clean result I did not observe.`;
       return { success: false, error: 'edit requires a non-empty "edits" array of { oldText, newText }' };
     }
     this.assertWritable(extra, abs);
+    await this.capturePreMutationSnapshot(extra, 'edit', abs);
     const instructions = await this.nestedInstructionsFor(extra, abs);
     if (instructions) return { success: false, error: `Read these instructions before resubmitting the mutation. No file was changed.\n${instructions}` };
 
@@ -3044,6 +3086,93 @@ clean result I did not observe.`;
       if (extra && action?.action === 'reply' && typeof text === 'string' && text.trim()) extra.decisions.push(text);
     });
     this.onTaskMessage('agentActionResult', async (msg: AbjectMessage) => { this.resetPendingTicketTimeouts((msg.payload as { taskId?: string }).taskId); });
+
+    this.on('listSnapshots', async (msg: AbjectMessage) => {
+      const { project, limit } = (msg.payload ?? {}) as { project?: string; limit?: number };
+      const resolved = await this.resolveSnapshotProject(project);
+      if (!resolved.project) return { success: false, error: resolved.error ?? 'Project not found' };
+      try {
+        const safeLimit = typeof limit === 'number' && Number.isFinite(limit) && limit > 0
+          ? Math.floor(limit)
+          : undefined;
+        return await this.snapshots.list(resolved.project.root, safeLimit);
+      } catch (err) {
+        return { success: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    });
+
+    this.on('undoSnapshot', async (msg: AbjectMessage) => {
+      const { project, snapshotId } = (msg.payload ?? {}) as { project?: string; snapshotId?: string };
+      const resolved = await this.resolveSnapshotProject(project);
+      if (!resolved.project) return { success: false, error: resolved.error ?? 'Project not found' };
+      try {
+        const id = typeof snapshotId === 'string' && snapshotId.trim() ? snapshotId.trim() : undefined;
+        return await this.snapshots.restore(resolved.project.root, id);
+      } catch (err) {
+        return { success: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    });
+
+    this.on('diffSnapshot', async (msg: AbjectMessage) => {
+      const { project, snapshotId } = (msg.payload ?? {}) as { project?: string; snapshotId?: string };
+      if (typeof snapshotId !== 'string' || !snapshotId.trim()) {
+        return { success: false, error: 'diffSnapshot requires a non-empty snapshotId' };
+      }
+      const resolved = await this.resolveSnapshotProject(project);
+      if (!resolved.project) return { success: false, error: resolved.error ?? 'Project not found' };
+      try {
+        return await this.snapshots.diff(resolved.project.root, snapshotId.trim());
+      } catch (err) {
+        return { success: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    });
+  }
+
+  private async capturePreMutationSnapshot(
+    extra: TaskExtra,
+    op: 'write' | 'edit',
+    absPath: string,
+  ): Promise<void> {
+    if (!extra.workRoot || !extra.project) return;
+    try {
+      const rel = this.displayPath(extra, absPath);
+      await this.snapshots.capture(extra.workRoot, {
+        projectName: extra.project.name,
+        taskId: extra.taskId,
+        note: `before ${op} ${rel}`,
+      });
+    } catch (err) {
+      log.warn('Workspace snapshot capture failed (non-fatal):', err);
+    }
+  }
+
+  private async resolveSnapshotProject(
+    projectName?: string,
+  ): Promise<{ project?: ExternalProject; error?: string }> {
+    const trimmed = typeof projectName === 'string' ? projectName.trim() : '';
+    if (trimmed) {
+      const resolved = await this.resolveProject(trimmed);
+      if (!resolved) {
+        return { error: `Unknown external project: ${trimmed}` };
+      }
+      return { project: resolved };
+    }
+    const projects = await this.listProjects();
+    if (projects.length === 0) {
+      return { error: 'No external project is registered in this workspace.' };
+    }
+    if (projects.length === 1) {
+      return { project: projects[0] };
+    }
+    const activeProjects = new Set<ExternalProject>();
+    for (const extra of this.taskExtras.values()) {
+      if (extra.project) activeProjects.add(extra.project);
+    }
+    if (activeProjects.size === 1) {
+      return { project: [...activeProjects][0] };
+    }
+    const names = projects.map(p => p.name).join(', ');
+    return { error: `Multiple external projects are registered (${names}); specify a project name.` };
   }
 
   // ─── Task lifecycle ─────────────────────────────────────────────

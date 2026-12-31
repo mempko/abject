@@ -526,6 +526,20 @@ export class CliServer extends Abject {
         name: this.str(params, 'name'), autonomy: this.str(params, 'autonomy'),
       });
 
+      // ── Workspace snapshots (non-invasive shadow-git /undo via ExternalCreator) ──
+      case 'listWorkspaceSnapshots': return this.snapshotRequest(this.str(params, 'workspaceId'), 'listSnapshots', {
+        ...(typeof params.project === 'string' && params.project.trim() !== '' ? { project: params.project.trim() } : {}),
+        ...(typeof params.limit === 'number' && Number.isFinite(params.limit) && params.limit > 0 ? { limit: Math.floor(params.limit) } : {}),
+      });
+      case 'undoWorkspaceSnapshot': return this.snapshotRequest(this.str(params, 'workspaceId'), 'undoSnapshot', {
+        ...(typeof params.project === 'string' && params.project.trim() !== '' ? { project: params.project.trim() } : {}),
+        ...(typeof params.snapshotId === 'string' && params.snapshotId.trim() !== '' ? { snapshotId: params.snapshotId.trim() } : {}),
+      });
+      case 'diffWorkspaceSnapshot': return this.snapshotRequest(this.str(params, 'workspaceId'), 'diffSnapshot', {
+        snapshotId: this.str(params, 'snapshotId'),
+        ...(typeof params.project === 'string' && params.project.trim() !== '' ? { project: params.project.trim() } : {}),
+      });
+
       // ── Settings ──────────────────────────────────────────────────────
       // Global settings go to SettingsManager, which takes changes from this
       // object and the Settings window only and never hands secrets out.
@@ -967,6 +981,18 @@ export class CliServer extends Abject {
     const registryId = await this.discoverInRegistry(deps.registryId, 'ExternalProjectRegistry');
     if (!registryId) throw new Error('This workspace has no external projects');
     const result = await this.request<unknown>(request(this.id, registryId, method, payload));
+    const failed = result as { success?: boolean; error?: string } | null;
+    if (failed && failed.success === false) throw new Error(failed.error ?? `${method} was refused`);
+    return result;
+  }
+
+  /** A request to a workspace's ExternalCreator (workspace snapshot list/diff/restore). */
+  private async snapshotRequest(workspaceId: string, method: string, payload: unknown): Promise<unknown> {
+    contractRequire(workspaceId.length > 0, 'workspaceId must be non-empty');
+    const deps = await this.resolveWorkspaceDeps(workspaceId);
+    const creatorId = await this.discoverInRegistry(deps.registryId, 'ExternalCreator');
+    if (!creatorId) throw new Error('This workspace has no ExternalCreator');
+    const result = await this.request<unknown>(request(this.id, creatorId, method, payload));
     const failed = result as { success?: boolean; error?: string } | null;
     if (failed && failed.success === false) throw new Error(failed.error ?? `${method} was refused`);
     return result;

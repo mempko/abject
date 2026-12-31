@@ -121,6 +121,37 @@ export interface ProjectRow {
   autonomy: string;
 }
 
+/** A non-invasive workspace snapshot entry (mirrors src/objects/workspace-snapshots.ts). */
+export interface SnapshotEntry {
+  id: string;
+  commitHash: string;
+  parentHash: string | null;
+  treeHash: string;
+  workRoot: string;
+  projectName: string;
+  taskId?: string;
+  note: string;
+  createdAt: number;
+  changedFiles: number;
+  skippedLargeFiles: string[];
+  kind: 'checkpoint' | 'pre_undo';
+}
+
+/** Result of restoring a workspace snapshot via `/undo`. */
+export interface SnapshotRestoreResult {
+  restoredId: string;
+  preUndoSnapshotId: string | null;
+  restoredFiles: number;
+  removedFiles: number;
+}
+
+/** Diffstat and unified diff for a workspace snapshot. */
+export interface SnapshotDiffResult {
+  snapshotId: string;
+  diff: string;
+  stat: string;
+}
+
 export interface GoalTask {
   id: string;
   description: string;
@@ -411,6 +442,36 @@ export class AbjectClient {
 
   setProjectAutonomy(workspaceId: string, name: string, autonomy: string): Promise<unknown> {
     return this.request('setProjectAutonomy', { workspaceId, name, autonomy });
+  }
+
+  listWorkspaceSnapshots(
+    workspaceId: string,
+    opts?: { project?: string; limit?: number },
+  ): Promise<SnapshotEntry[]> {
+    const params: Record<string, unknown> = { workspaceId };
+    if (opts?.project) params.project = opts.project;
+    if (opts?.limit !== undefined) params.limit = opts.limit;
+    return this.request('listWorkspaceSnapshots', params);
+  }
+
+  undoWorkspaceSnapshot(
+    workspaceId: string,
+    opts?: { project?: string; snapshotId?: string },
+  ): Promise<SnapshotRestoreResult> {
+    const params: Record<string, unknown> = { workspaceId };
+    if (opts?.project) params.project = opts.project;
+    if (opts?.snapshotId) params.snapshotId = opts.snapshotId;
+    return this.request('undoWorkspaceSnapshot', params);
+  }
+
+  diffWorkspaceSnapshot(
+    workspaceId: string,
+    snapshotId: string,
+    project?: string,
+  ): Promise<SnapshotDiffResult> {
+    const params: Record<string, unknown> = { workspaceId, snapshotId };
+    if (project) params.project = project;
+    return this.request('diffWorkspaceSnapshot', params);
   }
 
   get isReady(): boolean {
