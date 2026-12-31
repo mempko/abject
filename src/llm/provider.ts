@@ -51,15 +51,64 @@ export function isContextOverflowMessage(detail: string): boolean {
     .test(detail);
 }
 
+function errorDetailText(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') return err;
+  if (err && typeof err === 'object' && 'message' in err && typeof (err as { message: unknown }).message === 'string') {
+    return (err as { message: string }).message;
+  }
+  return String(err ?? '');
+}
+
+/**
+ * Whether an error describes a provider rejecting an image attachment
+ * (oversized, corrupt, unsupported format, or non-vision model) that
+ * stripping image parts and replacing them with diagnostic markers can fix.
+ */
+export function isImageRejectionError(err: unknown): boolean {
+  const text = errorDetailText(err);
+  if (!text) return false;
+  return /could not process image|image[_ -]?(parse[_ -]?error|too[_ -]?large|dimensions? exceed|exceeds? .*maximum|format.*not supported|is (invalid|corrupt|malformed))|invalid[_ -]?image([_ -]?(url|format|data))?|unsupported[_ -]?(image|media[_ -]?type)|does not support (image|images|vision|multimodal)|images? (are|is) not supported|vision (is )?not supported|image.*exceeds? (the )?(max|limit|size)|unable to decode image/i
+    .test(text);
+}
+
+/**
+ * Whether an error describes an invalid message role sequence or unpaired
+ * tool call/result history that deterministic message repair can fix.
+ */
+export function isRoleOrderError(err: unknown): boolean {
+  const text = errorDetailText(err);
+  if (!text) return false;
+  return /roles? must alternate|alternate between ['"]?user['"]? and ['"]?(assistant|model)['"]?|first message must (use|have|be) (the )?['"]?user['"]? role|must start with a ['"]?user['"]? message|consecutive ['"]?(user|assistant|model)['"]? (messages?|turns?)|invalid role (order|sequence)|unexpected role|tool_use.*without.*tool_result|tool_result.*without.*tool_use|unexpected `?(tool_use_id|tool_call_id)`?|must be followed by tool messages|must be a response to a prece+ding message with ['"]?tool_calls['"]?|function response turn.*function call turn/i
+    .test(text);
+}
+
 export interface TextPart { type: 'text'; text: string; }
 export interface ImagePart { type: 'image'; mediaType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'; data: string; }
 /** A document (e.g. a PDF) sent as base64. `name` is an optional display label. */
 export interface DocumentPart { type: 'document'; mediaType: 'application/pdf'; data: string; name?: string; }
+/** Extended thinking block with provider signature (or redacted opaque payload). */
+export interface ThinkingPart { type: 'thinking'; thinking: string; signature?: string; redacted?: string; }
+/** Opaque redacted thinking block returned by thinking-capable providers. */
+export interface RedactedThinkingPart { type: 'redacted_thinking'; data: string; }
+export type ReasoningPart = ThinkingPart | RedactedThinkingPart;
 export type ContentPart = TextPart | ImagePart | DocumentPart;
+export type ExtendedContentPart = ContentPart | ReasoningPart;
+
+export function isThinkingPart(part: ExtendedContentPart): part is ReasoningPart {
+  return part.type === 'thinking' || part.type === 'redacted_thinking';
+}
 
 export interface LLMMessage {
   role: 'system' | 'user' | 'assistant';
   content: string | ContentPart[];
+  /**
+   * Captured thinking / redacted_thinking blocks from an assistant turn.
+   * Kept alongside `content` so providers without thinking round-trip
+   * (OpenAI, Gemini) keep narrowing `ContentPart` safely while Anthropic
+   * round-trips thinking blocks and signatures within the same model tier.
+   */
+  thinking?: ReasoningPart[];
   /**
    * Marks this message as the end of a stable, cacheable prefix.
    *
@@ -313,9 +362,13 @@ export interface LLMCompletionResult {
      */
     costUsd?: number;
   };
+  /** Captured thinking / redacted_thinking blocks returned by the provider. */
+  thinking?: ReasoningPart[];
 }
 
 export interface LLMStreamChunk {
+  /** Captured thinking / redacted_thinking blocks, set on the terminal (done) chunk when present. */
+  thinking?: ReasoningPart[];
   execution?: ExecutionProvenance;
   /** Native tools the provider refused on this request; set on the final empty chunk after retries. */
   deniedActions?: string[];

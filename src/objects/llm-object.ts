@@ -719,7 +719,7 @@ export class LLMObject extends Abject {
             methods: [
               {
                 name: 'complete',
-                description: 'Complete a conversation',
+                description: 'Complete a conversation. Returns content, finishReason, resolved model, execution provenance, preserved thinking blocks when present, and full usage (inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens, priced costUsd fallback).',
                 parameters: [
                   {
                     name: 'messages',
@@ -798,7 +798,7 @@ export class LLMObject extends Abject {
               },
               {
                 name: 'stream',
-                description: 'Stream a conversation completion. Sends llmChunk events for each token, returns full accumulated content.',
+                description: 'Stream a conversation completion. Sends llmChunk events for each token; returns full accumulated content, stopReason, resolved model, execution provenance, preserved thinking blocks when present, and full usage (inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens, priced costUsd fallback).',
                 parameters: [
                   {
                     name: 'messages',
@@ -1600,7 +1600,14 @@ export class LLMObject extends Abject {
       if (!provider.stream) {
         const result = await this.completeAttempt(route, messages, options, callerId, ledgerId, onBehalfOf, fallbackOf);
         // 'length' is the provider-agnostic signal for a truncated response.
-        return { content: result.content, execution: result.execution, usage: result.usage, stopReason: result.finishReason === 'length' ? 'max_tokens' : result.finishReason };
+        return {
+          content: result.content,
+          execution: result.execution,
+          model: result.model ?? result.execution?.model ?? this.modelFor(provider, effectiveOptions),
+          usage: result.usage,
+          ...(result.thinking?.length ? { thinking: result.thinking } : {}),
+          stopReason: result.finishReason === 'length' ? 'max_tokens' : result.finishReason,
+        };
       }
 
       const totalChars = messages.reduce((sum, m2) => sum + getTextContent(m2).length, 0);
@@ -1639,6 +1646,7 @@ export class LLMObject extends Abject {
       let stopReason: string | undefined;
       let usage: LLMStreamChunk['usage'];
       let execution: ExecutionProvenance | undefined;
+      let thinking: LLMStreamChunk['thinking'];
       // A kill ends the wait at once, even before the first chunk: the
       // provider is told to stop, and whatever it sends after is dropped.
       const kill = this.killSignal(activeReq.id);
@@ -1652,6 +1660,9 @@ export class LLMObject extends Abject {
           if (chunk.stopReason) stopReason = chunk.stopReason;
           if (chunk.usage) usage = chunk.usage;
           if (chunk.execution) execution = chunk.execution;
+          if (chunk.thinking?.length) {
+            thinking = thinking ? [...thinking, ...chunk.thinking] : [...chunk.thinking];
+          }
           activeReq.outputChars = fullContent.length;
           progress.emittedChars = fullContent.length;
           // Send each chunk as an event back to the requester
@@ -1700,9 +1711,24 @@ export class LLMObject extends Abject {
         ? 'unknown (no finish frame — possible truncation)'
         : (stopReason ?? 'unknown');
       log.info(`← ${provider.name} stream | ${fullContent.length} chars | ${elapsed}ms | reason=${reasonNote}${tokenSummary}`);
+      const resolvedModel = execution?.model ?? this.modelFor(provider, effectiveOptions);
       this.trackRequestEnd(ledgerId, fullContent, usage, stopReason);
       this.trackCacheWarmth(provider.name, effectiveOptions, messages, usage);
-      return { content: fullContent, stopReason, usage, execution };
+      let enrichedUsage = usage;
+      if (enrichedUsage && typeof enrichedUsage.costUsd !== 'number') {
+        const priced = this.priceCall(provider.name, resolvedModel, enrichedUsage);
+        if (typeof priced.costUsd === 'number') {
+          enrichedUsage = { ...enrichedUsage, costUsd: priced.costUsd };
+        }
+      }
+      return {
+        content: fullContent,
+        stopReason,
+        usage: enrichedUsage,
+        execution,
+        model: resolvedModel,
+        ...(thinking?.length ? { thinking } : {}),
+      };
       };
 
       // Primary first, then each configured fallback in order. A fallback
@@ -2385,7 +2411,7 @@ export class LLMObject extends Abject {
     onBehalfOf: string | undefined,
     fallbackOf: string | undefined,
     ledgerMeta?: LedgerMeta,
-  ): Promise<LLMCompletionResult> {
+  ): Promise<LLMCompletionResult & { model?: string }> {
     const { provider } = route;
     const effectiveOptions = this.applyRouting(options, route.modelOverride, route.effortOverride);
 
@@ -2429,7 +2455,19 @@ export class LLMObject extends Abject {
       if (typeof result.content !== 'string') throw new EmptyCompletionError(`${provider.name} returned no text`, provider.name);
       log.info(`← ${provider.name} | ${result.content.length} chars | ${elapsed}ms | reason=${result.finishReason} | tokens=${result.usage?.inputTokens ?? '?'}in/${result.usage?.outputTokens ?? '?'}out`);
       if (callerId) this.trackRequestEnd(trackId, result.content, result.usage, result.finishReason);
-      return result;
+      const resolvedModel = result.execution?.model ?? this.modelFor(provider, effectiveOptions);
+      let enrichedUsage = result.usage;
+      if (enrichedUsage && typeof enrichedUsage.costUsd !== 'number') {
+        const priced = this.priceCall(provider.name, resolvedModel, enrichedUsage);
+        if (typeof priced.costUsd === 'number') {
+          enrichedUsage = { ...enrichedUsage, costUsd: priced.costUsd };
+        }
+      }
+      return {
+        ...result,
+        ...(enrichedUsage ? { usage: enrichedUsage } : {}),
+        model: resolvedModel,
+      };
     } catch (err) {
       const elapsed = Date.now() - start;
       const errMsg = err instanceof Error ? err.message : String(err);

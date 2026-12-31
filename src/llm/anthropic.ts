@@ -13,6 +13,7 @@ import {
   ModelTier,
   ModelInfo,
   ContentPart,
+  ReasoningPart,
   EffortLevel,
   CacheProfile,
   ContextOverflowError,
@@ -49,6 +50,13 @@ type AnthropicContentBlock = {
   source: { type: 'base64'; media_type: string; data: string };
   title?: string;
   cache_control?: CacheControl;
+} | {
+  type: 'thinking';
+  thinking: string;
+  signature: string;
+} | {
+  type: 'redacted_thinking';
+  data: string;
 };
 
 type AnthropicSystemBlock = {
@@ -111,7 +119,13 @@ interface AnthropicResponse {
   id: string;
   type: string;
   role: string;
-  content: { type: string; text: string }[];
+  content: {
+    type: string;
+    text?: string;
+    thinking?: string;
+    signature?: string;
+    data?: string;
+  }[];
   model: string;
   stop_reason: string;
   usage: {
@@ -297,7 +311,7 @@ export class AnthropicProvider extends BaseLLMProvider {
     const conversationMessages = messages.filter((m) => m.role !== 'system');
     const anthropicMessages: AnthropicMessage[] = conversationMessages.map((m) => ({
       role: m.role as 'user' | 'assistant',
-      content: this.mapContent(m.content),
+      content: this.mapContent(m.content, m.role === 'assistant' ? m.thinking : undefined),
     }));
     this.applyCacheBreakpoint(anthropicMessages);
 
@@ -454,8 +468,12 @@ export class AnthropicProvider extends BaseLLMProvider {
     }
 
     const blocks = last.content;
-    if (blocks.length === 0) return;
-    blocks[blocks.length - 1].cache_control = { type: 'ephemeral' };
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const block = blocks[i];
+      if (block.type === 'thinking' || block.type === 'redacted_thinking') continue;
+      block.cache_control = { type: 'ephemeral' };
+      return;
+    }
   }
 
   async isAvailable(): Promise<boolean> {
@@ -499,11 +517,23 @@ export class AnthropicProvider extends BaseLLMProvider {
 
       const data = JSON.parse(response.body) as AnthropicResponse;
 
-      // Extract text content
+      // Extract text content and thinking / redacted_thinking blocks
       const content = data.content
         .filter((c) => c.type === 'text')
-        .map((c) => c.text)
+        .map((c) => c.text ?? '')
         .join('');
+      const thinking: ReasoningPart[] = [];
+      for (const block of data.content) {
+        if (block.type === 'thinking') {
+          thinking.push({
+            type: 'thinking',
+            thinking: block.thinking ?? '',
+            ...(block.signature ? { signature: block.signature } : {}),
+          });
+        } else if (block.type === 'redacted_thinking' && typeof block.data === 'string') {
+          thinking.push({ type: 'redacted_thinking', data: block.data });
+        }
+      }
 
       return {
         content,
@@ -514,6 +544,7 @@ export class AnthropicProvider extends BaseLLMProvider {
           cacheReadTokens: data.usage.cache_read_input_tokens,
           cacheWriteTokens: data.usage.cache_creation_input_tokens,
         },
+        ...(thinking.length > 0 ? { thinking } : {}),
       };
     }, { label: 'anthropic.complete' });
   }
@@ -521,7 +552,7 @@ export class AnthropicProvider extends BaseLLMProvider {
   /**
    * Non-streaming result assembled from the streaming path. Used when thinking
    * is enabled or max_tokens is large, where the plain endpoint would truncate
-   * or reject. Usage is captured from the stream's terminal chunk.
+   * or reject. Usage and thinking blocks are captured from the stream's terminal chunk.
    */
   private async completeViaStream(
     messages: LLMMessage[],
@@ -530,17 +561,20 @@ export class AnthropicProvider extends BaseLLMProvider {
     let content = '';
     let stopReason: string | undefined;
     let usage: LLMCompletionResult['usage'];
+    let thinking: ReasoningPart[] | undefined;
     for await (const chunk of this.stream(messages, options)) {
       if (chunk.content) content += chunk.content;
       if (chunk.done) {
         stopReason = chunk.stopReason;
         if (chunk.usage) usage = chunk.usage;
+        if (chunk.thinking && chunk.thinking.length > 0) thinking = chunk.thinking;
       }
     }
     return {
       content,
       finishReason: stopReason === 'end_turn' ? 'stop' : (stopReason ? 'length' : 'stop'),
       usage,
+      ...(thinking ? { thinking } : {}),
     };
   }
 
@@ -632,6 +666,26 @@ export class AnthropicProvider extends BaseLLMProvider {
     const deltaTypes: string[] = [];
     let stopReason: string | undefined;
     let usage: LLMStreamChunk['usage'];
+    const thinkingBlocks = new Map<
+      number,
+      { type: 'thinking'; thinking: string; signature: string } | { type: 'redacted_thinking'; data: string }
+    >();
+    const collectThinking = (): ReasoningPart[] | undefined => {
+      if (thinkingBlocks.size === 0) return undefined;
+      const ordered = [...thinkingBlocks.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([, block]): ReasoningPart => {
+          if (block.type === 'redacted_thinking') {
+            return { type: 'redacted_thinking', data: block.data };
+          }
+          return {
+            type: 'thinking',
+            thinking: block.thinking,
+            ...(block.signature ? { signature: block.signature } : {}),
+          };
+        });
+      return ordered.length > 0 ? ordered : undefined;
+    };
 
     while (true) {
       const { done, value } = await reader.read();
@@ -649,7 +703,8 @@ export class AnthropicProvider extends BaseLLMProvider {
         const data = line.slice(6);
         if (data === '[DONE]') {
           if (emittedTextChars === 0) this.warnEmptyStream(eventTypeCounts, blockTypes, deltaTypes, stopReason);
-          yield { content: '', done: true, stopReason, usage };
+          const thinking = collectThinking();
+          yield { content: '', done: true, stopReason, usage, ...(thinking ? { thinking } : {}) };
           return;
         }
 
@@ -668,10 +723,35 @@ export class AnthropicProvider extends BaseLLMProvider {
               cacheWriteTokens: u.cache_creation_input_tokens,
             };
           } else if (event.type === 'content_block_start' && event.content_block?.type) {
-            blockTypes.push(String(event.content_block.type));
+            const cb = event.content_block;
+            blockTypes.push(String(cb.type));
+            const idx = typeof event.index === 'number' ? event.index : thinkingBlocks.size;
+            if (cb.type === 'thinking') {
+              thinkingBlocks.set(idx, {
+                type: 'thinking',
+                thinking: typeof cb.thinking === 'string' ? cb.thinking : '',
+                signature: typeof cb.signature === 'string' ? cb.signature : '',
+              });
+            } else if (cb.type === 'redacted_thinking' && typeof cb.data === 'string') {
+              thinkingBlocks.set(idx, { type: 'redacted_thinking', data: cb.data });
+            }
           } else if (event.type === 'content_block_delta') {
             const deltaType = event.delta?.type;
             if (deltaType) deltaTypes.push(String(deltaType));
+            const idx = typeof event.index === 'number' ? event.index : -1;
+            if (deltaType === 'thinking_delta' && typeof event.delta?.thinking === 'string') {
+              const existing = thinkingBlocks.get(idx);
+              if (existing && existing.type === 'thinking') {
+                existing.thinking += event.delta.thinking;
+              } else if (idx >= 0) {
+                thinkingBlocks.set(idx, { type: 'thinking', thinking: event.delta.thinking, signature: '' });
+              }
+            } else if (deltaType === 'signature_delta' && typeof event.delta?.signature === 'string') {
+              const existing = thinkingBlocks.get(idx);
+              if (existing && existing.type === 'thinking') {
+                existing.signature += event.delta.signature;
+              }
+            }
             const text = event.delta?.text ?? '';
             if (text) emittedTextChars += text.length;
             yield {
@@ -683,7 +763,8 @@ export class AnthropicProvider extends BaseLLMProvider {
             if (event.usage?.output_tokens != null && usage) usage.outputTokens = event.usage.output_tokens;
           } else if (event.type === 'message_stop') {
             if (emittedTextChars === 0) this.warnEmptyStream(eventTypeCounts, blockTypes, deltaTypes, stopReason);
-            yield { content: '', done: true, stopReason, usage };
+            const thinking = collectThinking();
+            yield { content: '', done: true, stopReason, usage, ...(thinking ? { thinking } : {}) };
             return;
           }
         } catch {
@@ -693,7 +774,8 @@ export class AnthropicProvider extends BaseLLMProvider {
     }
 
     if (emittedTextChars === 0) this.warnEmptyStream(eventTypeCounts, blockTypes, deltaTypes, stopReason);
-    yield { content: '', done: true, stopReason, usage };
+    const thinking = collectThinking();
+    yield { content: '', done: true, stopReason, usage, ...(thinking ? { thinking } : {}) };
   }
 
   /**
@@ -725,15 +807,40 @@ export class AnthropicProvider extends BaseLLMProvider {
    * Map LLMMessage content to Anthropic API format.
    * String content passes through; ContentPart[] maps to Anthropic content blocks.
    */
-  private mapContent(content: string | ContentPart[]): string | AnthropicContentBlock[] {
-    if (typeof content === 'string') return content;
-    return content.map((part): AnthropicContentBlock => {
+  private mapContent(
+    content: string | ContentPart[],
+    thinking?: ReasoningPart[],
+  ): string | AnthropicContentBlock[] {
+    const thinkingBlocks: AnthropicContentBlock[] = [];
+    if (thinking && thinking.length > 0) {
+      for (const part of thinking) {
+        if (part.type === 'redacted_thinking') {
+          thinkingBlocks.push({ type: 'redacted_thinking', data: part.data });
+        } else if (part.type === 'thinking') {
+          if (part.redacted !== undefined) {
+            thinkingBlocks.push({ type: 'redacted_thinking', data: part.redacted });
+          } else if (part.signature) {
+            thinkingBlocks.push({ type: 'thinking', thinking: part.thinking, signature: part.signature });
+          }
+        }
+      }
+    }
+
+    if (typeof content === 'string') {
+      if (thinkingBlocks.length === 0) return content;
+      return content.length > 0
+        ? [...thinkingBlocks, { type: 'text', text: content }]
+        : thinkingBlocks;
+    }
+
+    const mapped = content.map((part): AnthropicContentBlock => {
       if (part.type === 'text') return { type: 'text', text: part.text };
       if (part.type === 'document') {
         return { type: 'document', source: { type: 'base64', media_type: part.mediaType, data: part.data }, title: part.name };
       }
       return { type: 'image', source: { type: 'base64', media_type: part.mediaType, data: part.data } };
     });
+    return thinkingBlocks.length > 0 ? [...thinkingBlocks, ...mapped] : mapped;
   }
 
   protected buildHeaders(): Record<string, string> {
