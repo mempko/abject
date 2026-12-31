@@ -18,6 +18,13 @@ import type { ClawHubSkillSummary, SkillBundle } from './clawhub-client.js';
 import { buildMcpSkillMd, packageToMcpCommand, remoteMcpUrl, sanitiseSkillName } from '../core/skill-synth.js';
 import { formatMCPToolList, mcpImageMarker } from '../core/mcp-format.js';
 import type { MCPImage } from '../core/mcp-types.js';
+import {
+  formatCompactSkillSummaries,
+  lockPromptDiet,
+  type LockedPromptDiet,
+  type ModelTierLike,
+  type PromptDietProfile,
+} from './prompt-diet.js';
 import { buildAbjectUrl } from './widgets/markdown-image-resolver.js';
 import { choiceOf, noulOf } from '../llm/decision.js';
 import type { DecisionQuestion, DecisionText } from '../llm/decision.js';
@@ -99,8 +106,128 @@ interface LastCall {
   tail?: string;
 }
 
+export interface EnabledMCPServerPromptInfo {
+  name: string;
+  description: string;
+  tools: Array<{ name: string; description: string; inputSchema?: Record<string, unknown> }>;
+  bridgeId?: string;
+}
+
+const COMPACT_MCP_DESC_CHARS = 110;
+
+/**
+ * Lock SkillAgent's prompt-diet profile once at task start so the system prompt
+ * prefix stays KV-cache stable even if the active tier changes mid-task.
+ */
+export function resolveSkillAgentPromptDiet(
+  initialTier?: ModelTierLike,
+  now?: number,
+): LockedPromptDiet {
+  return lockPromptDiet(initialTier, now);
+}
+
+/**
+ * Render the enabled-skills section according to the locked prompt-diet profile.
+ * - `lean` (smart tier): compact 1-line summaries via `formatCompactSkillSummaries`
+ *   plus a concise `load_skill` pointer; full instructions load on demand.
+ * - `full` (non-smart tiers): existing verbose per-skill sections for compatibility.
+ */
+export function formatEnabledSkillsPromptSection(
+  skills: readonly EnabledSkillSummary[],
+  profile: PromptDietProfile,
+): string {
+  if (skills.length === 0) return '';
+
+  if (profile === 'lean') {
+    const compact = formatCompactSkillSummaries(
+      skills.map(s => ({ name: s.name, description: s.description })),
+    );
+    if (!compact) return '';
+
+    let section = `\n${compact}\n`;
+    section += 'Call `{"action":"load_skill","name":"<name>"}` before acting on a skill to load its full instructions; answer state questions by running the skill.\n';
+
+    const envParts: string[] = [];
+    for (const skill of skills) {
+      if (!skill.env) continue;
+      const keys = Object.keys(skill.env).filter(k => skill.env![k]);
+      if (keys.length > 0) {
+        envParts.push(`${skill.name} (${keys.join(', ')})`);
+      }
+    }
+    if (envParts.length > 0) {
+      section += `Configured env (pre-set in shell): ${envParts.join('; ')}\n`;
+    }
+    return section;
+  }
+
+  let section = '\n## Enabled Skills\n\n';
+  section += 'When a task names one of these, or asks for something one of them covers, **your first action is `load_skill` for it**. The line below each name is a one-sentence summary written for a roster; the skill\'s own instructions say what it actually is, how it is invoked, and what it can report, and you cannot plan the task properly without them. Loading costs one step and settles what the rest of the task should be.\n\n';
+  section += 'A task about the state of something a skill covers is answered BY that skill — run it and report what it says. It is not answered by investigating this system: searching the registry for an object of that name, reading logs, or asking agents about themselves tells you about Abjects, not about the thing the user asked after. If the skill turns out not to cover it, say so from what the skill reported.\n\n';
+  for (const skill of skills) {
+    section += `### ${skill.name}\n${skill.description}\n`;
+    section += `Load its instructions: {"action":"load_skill","name":${JSON.stringify(skill.name)}}\n\n`;
+
+    // Show configured env vars (masked)
+    if (skill.env) {
+      const keys = Object.keys(skill.env).filter(k => skill.env![k]);
+      if (keys.length > 0) {
+        section += 'Configured environment variables (pre-set in shell):\n';
+        for (const k of keys) {
+          section += `- ${k} (set)\n`;
+        }
+        section += '\n';
+      }
+    }
+  }
+  return section;
+}
+
+/**
+ * Render the connected-MCP-servers section according to the locked prompt-diet profile.
+ * - `lean` (smart tier): compact server roster only; defers static tool lists/schemas
+ *   to Abject's existing zero-schema on-demand discovery via the `ask` protocol on MCPBridge.
+ * - `full` (non-smart tiers): existing eager `formatMCPToolList` output for compatibility.
+ */
+export function formatConnectedMCPServersPromptSection(
+  servers: readonly EnabledMCPServerPromptInfo[],
+  profile: PromptDietProfile,
+): string {
+  if (servers.length === 0) return '';
+
+  if (profile === 'lean') {
+    let section = '\n## Connected MCP Servers (discover tool schemas on demand via `ask`)\n\n';
+    for (const server of servers) {
+      const clean = (server.description ?? '').replace(/\s+/g, ' ').trim();
+      const desc = clean.length <= COMPACT_MCP_DESC_CHARS
+        ? clean
+        : `${clean.slice(0, COMPACT_MCP_DESC_CHARS - 1).trimEnd()}…`;
+      const toolCount = server.tools.length;
+      const toolTag = toolCount === 1 ? '1 tool' : `${toolCount} tools`;
+      const bridgeTag = server.bridgeId ? `, bridge: ${server.bridgeId}` : '';
+      section += `- ${server.name} (${toolTag}${bridgeTag})${desc ? `: ${desc}` : ''}\n`;
+    }
+    section += '\nAsk `MCPBridge` via the `ask` protocol (or inspect via `submit_job`) to discover tool names and parameter schemas on demand, then invoke with `mcp_tool_call` (`server`, `tool`, `input`) or `call(bridgeId, \'callTool\', { toolName, input })` for deterministic flows.\n\n';
+    return section;
+  }
+
+  let section = `\n## Connected MCP Servers\n\n`;
+  section += `These servers are running locally. To call one of their tools from inside this task, use the \`mcp_tool_call\` action — the LLM decides which tool fits the request. For scheduled or deterministic flows (e.g. polling every minute), prefer calling the MCPBridge directly from job code (\`call(bridgeId, 'callTool', { toolName, input })\`) so the loop runs without an LLM in it; ask the bridge via \`ask\` for a full per-tool schema at that point.\n\n`;
+  for (const server of servers) {
+    section += `### ${server.name}\n${server.description}\n\n`;
+    if (server.tools.length > 0) {
+      section += 'Available tools:\n';
+      section += formatMCPToolList(server.tools);
+      section += '\n';
+    }
+    section += `\nUse \`mcp_tool_call\` with \`server: "${server.name}"\`, \`tool: "<tool_name>"\`, and \`input: { ...parameters }\`. Pass parameter names exactly as listed (case-sensitive).\n\n`;
+  }
+  return section;
+}
+
 interface TaskExtra {
   lastResult?: string;
+  promptDiet?: LockedPromptDiet;
   /**
    * Goal this task belongs to. Actions must read it from here, not from the
    * shared `_currentGoalId` field: the queue runner starts the next task
@@ -150,8 +277,8 @@ export class SkillAgent extends Abject {
   private taskExtras = new Map<string, TaskExtra>();
   private installedSkillDescriptions = '(none)';
 
-  /** Cached system prompt (rebuilt when skills change). */
-  private cachedSystemPrompt?: string;
+  /** Cached system prompts per diet profile (rebuilt when skills change). */
+  private cachedSystemPrompts = new Map<PromptDietProfile, string>();
 
   /** The roster description last registered, for the ask-scope judgment. */
   private rosterDescription?: string;
@@ -339,12 +466,15 @@ When invited to contribute to a Sprint Plan, describe the specific task I could 
       // SkillAgent's TaskExtra, and AgentAbject's queue inFlight slot share
       // one ID. Falls back to a fresh `skill-exec-${...}` for legacy callers.
       const taskId = explicitTaskId ?? tupleId ?? `skill-exec-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      this.taskExtras.set(taskId, { goalId, task: description });
+      const requestedTier = (data as { tier?: ModelTierLike; modelTier?: ModelTierLike } | undefined)?.tier
+        ?? (data as { modelTier?: ModelTierLike } | undefined)?.modelTier;
+      const promptDiet = resolveSkillAgentPromptDiet(requestedTier);
+      this.taskExtras.set(taskId, { goalId, task: description, promptDiet });
       this._currentGoalId = goalId;
 
       try {
         const [systemPrompt, preselect] = await Promise.all([
-          this.buildSystemPrompt(),
+          this.buildSystemPrompt(promptDiet.profile),
           this.preselectSkill(description, { approach, failureHistory }, { goalId, taskId }),
         ]);
         // An authoring task is the Task Scope's immediate fail; judged
@@ -396,13 +526,18 @@ When invited to contribute to a Sprint Plan, describe the specific task I could 
 
     // ── Direct runTask handler ──
     this.on('runTask', async (msg: AbjectMessage) => {
-      const { task } = msg.payload as { task: string };
+      const { task, tier, modelTier } = msg.payload as {
+        task: string;
+        tier?: ModelTierLike;
+        modelTier?: ModelTierLike;
+      };
       const taskId = `skill-run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      this.taskExtras.set(taskId, { task });
+      const promptDiet = resolveSkillAgentPromptDiet(tier ?? modelTier);
+      this.taskExtras.set(taskId, { task, promptDiet });
 
       try {
         const [systemPrompt, preselect] = await Promise.all([
-          this.buildSystemPrompt(),
+          this.buildSystemPrompt(promptDiet.profile),
           this.preselectSkill(task, {}, { taskId }),
         ]);
         if (preselect.failFast) {
@@ -508,7 +643,7 @@ When invited to contribute to a Sprint Plan, describe the specific task I could 
     // ── SkillRegistry change handler ──
     this.on('changed', async (msg: AbjectMessage) => {
       if (msg.routing.from === this.skillRegistryId) {
-        this.cachedSystemPrompt = undefined;
+        this.cachedSystemPrompts.clear();
         this.secretValues = undefined;
         // Re-register so agent description reflects current skills
         await this.registerWithAgentAbject();
@@ -1487,8 +1622,9 @@ When invited to contribute to a Sprint Plan, describe the specific task I could 
   // System Prompt
   // ═══════════════════════════════════════════════════════════════════
 
-  private async buildSystemPrompt(): Promise<string> {
-    if (this.cachedSystemPrompt) return this.cachedSystemPrompt;
+  private async buildSystemPrompt(profile: PromptDietProfile = 'full'): Promise<string> {
+    const cached = this.cachedSystemPrompts.get(profile);
+    if (cached) return cached;
 
     let prompt = `You are a skill execution agent. You complete tasks by exercising installed skills: calling MCP server tools, making HTTP requests, reading/writing configuration and data files, running shell commands, and searching the web.
 
@@ -1746,59 +1882,21 @@ When using curl, use -s (silent) and pipe JSON through jq.
         const skills = await this.request<EnabledSkillSummary[]>(
           request(this.id, this.skillRegistryId, 'getEnabledSkills', {}),
         );
-        if (skills.length > 0) {
-          prompt += '\n## Enabled Skills\n\n';
-          prompt += 'When a task names one of these, or asks for something one of them covers, **your first action is `load_skill` for it**. The line below each name is a one-sentence summary written for a roster; the skill\'s own instructions say what it actually is, how it is invoked, and what it can report, and you cannot plan the task properly without them. Loading costs one step and settles what the rest of the task should be.\n\n';
-          prompt += 'A task about the state of something a skill covers is answered BY that skill — run it and report what it says. It is not answered by investigating this system: searching the registry for an object of that name, reading logs, or asking agents about themselves tells you about Abjects, not about the thing the user asked after. If the skill turns out not to cover it, say so from what the skill reported.\n\n';
-          for (const skill of skills) {
-            prompt += `### ${skill.name}\n${skill.description}\n`;
-            prompt += `Load its instructions: {"action":"load_skill","name":${JSON.stringify(skill.name)}}\n\n`;
-
-            // Show configured env vars (masked)
-            if (skill.env) {
-              const keys = Object.keys(skill.env).filter(k => skill.env![k]);
-              if (keys.length > 0) {
-                prompt += 'Configured environment variables (pre-set in shell):\n';
-                for (const k of keys) {
-                  prompt += `- ${k} (set)\n`;
-                }
-                prompt += '\n';
-              }
-            }
-          }
-        }
+        prompt += formatEnabledSkillsPromptSection(skills, profile);
       } catch { /* SkillRegistry not available */ }
     }
 
-    // Append connected MCP servers and their tools
+    // Append connected MCP servers (lean defers tool schemas to on-demand `ask`)
     if (this.skillRegistryId) {
       try {
-        const servers = await this.request<Array<{
-          name: string;
-          description: string;
-          tools: Array<{ name: string; description: string; inputSchema?: Record<string, unknown> }>;
-          bridgeId?: string;
-        }>>(
+        const servers = await this.request<EnabledMCPServerPromptInfo[]>(
           request(this.id, this.skillRegistryId, 'getEnabledMCPServers', {}),
         );
-
-        if (servers.length > 0) {
-          prompt += `\n## Connected MCP Servers\n\n`;
-          prompt += `These servers are running locally. To call one of their tools from inside this task, use the \`mcp_tool_call\` action — the LLM decides which tool fits the request. For scheduled or deterministic flows (e.g. polling every minute), prefer calling the MCPBridge directly from job code (\`call(bridgeId, 'callTool', { toolName, input })\`) so the loop runs without an LLM in it; ask the bridge via \`ask\` for a full per-tool schema at that point.\n\n`;
-          for (const server of servers) {
-            prompt += `### ${server.name}\n${server.description}\n\n`;
-            if (server.tools.length > 0) {
-              prompt += 'Available tools:\n';
-              prompt += formatMCPToolList(server.tools);
-              prompt += '\n';
-            }
-            prompt += `\nUse \`mcp_tool_call\` with \`server: "${server.name}"\`, \`tool: "<tool_name>"\`, and \`input: { ...parameters }\`. Pass parameter names exactly as listed (case-sensitive).\n\n`;
-          }
-        }
+        prompt += formatConnectedMCPServersPromptSection(servers, profile);
       } catch { /* MCP not available */ }
     }
 
-    this.cachedSystemPrompt = prompt;
+    this.cachedSystemPrompts.set(profile, prompt);
     return prompt;
   }
 
