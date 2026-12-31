@@ -13,6 +13,7 @@ import { Sandbox, SandboxTimeLimitError } from '../core/sandbox.js';
 import { Log } from '../core/timed-log.js';
 import { levenshtein } from './source-diff.js';
 import { isReadOperation } from '../core/surprise.js';
+import { learningFingerprint } from '../core/learning.js';
 import { isPrivatePayload, shown, PRIVATE_TEXT } from '../core/privacy.js';
 
 const log = new Log('JobManager');
@@ -41,6 +42,8 @@ export interface Job {
   code: string;
   callerId: AbjectId;
   taskId?: string;
+  /** Set only when the entire job made a single getSource call. */
+  sourceRevision?: string;
   /**
    * Holder-bound permission grant the job's calls run under
    * (docs/design/permission-modes.html §6). Carried into each call's
@@ -100,6 +103,7 @@ interface RunningJob {
 export interface JobResult {
   jobId: string;
   status: 'completed' | 'failed';
+  sourceRevision?: string;
   result?: unknown;
   error?: string;
 }
@@ -321,6 +325,7 @@ export class JobManager extends Abject {
             jobId: finished.id,
             status: finished.status,
             result: finished.result,
+            ...(finished.sourceRevision ? { sourceRevision: finished.sourceRevision } : {}),
             error: finished.error,
           } as JobResult);
         } catch (err) {
@@ -609,13 +614,24 @@ export class JobManager extends Abject {
       return { ...(payload as Record<string, unknown>), private: true };
     };
 
+    // A source-slicing job may return a different projection on each turn.
+    // Report the revision actually read, independently of its rendered result.
+    // Mixed jobs (including edits) must never be classified as a single read.
+    let calls = 0;
     /** Send one call for the job; the helpers below decide whether it may go. */
     const sendCall = async (resolved: AbjectId, actualMethod: string, actualPayload: unknown) => {
+      calls++;
+      if (calls > 1) delete job.sourceRevision;
       const msg = request(this.id, resolved as AbjectId, actualMethod, await markedPrivate(resolved, actualPayload));
       this.invocationContexts.set(msg.header.messageId, { callerId, taskId: job.taskId, ...(job.grantId ? { grantId: job.grantId } : {}), target: resolved as AbjectId });
       running.awaiting.set(resolved, (running.awaiting.get(resolved) ?? 0) + 1);
       try {
-        return await this.request<unknown>(msg, JOB_WAIT_MS);
+        const reply = await this.request<unknown>(msg, JOB_WAIT_MS);
+        if (calls === 1 && actualMethod === 'getSource' && typeof reply === 'string') {
+          const revision = await learningFingerprint([resolved, (actualPayload as { objectId?: string })?.objectId, reply]);
+          if (calls === 1) job.sourceRevision = revision;
+        }
+        return reply;
       } finally {
         this.invocationContexts.delete(msg.header.messageId);
         const left = (running.awaiting.get(resolved) ?? 1) - 1;

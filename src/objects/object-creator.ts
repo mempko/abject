@@ -63,6 +63,9 @@ const OBJECT_CREATOR_INTERFACE = 'abjects:object-creator' as InterfaceId;
  */
 const GOAL_DRAFT_KEY = 'objectcreator:staged-draft';
 
+/** Bound work per draft read while letting related UI sections share one step. */
+const MAX_DRAFT_RANGES = 8;
+
 /**
  * A short fingerprint of a source text: its length and a 32-bit FNV-1a hash.
  * It names which version of an object a draft was built on, so a draft whose
@@ -322,6 +325,8 @@ interface LoopState {
    * unchanged file every turn is what used to blow the conversation budget.
    */
   renderedSource?: string;
+  /** Lines already delivered from this exact revision, including overlapping requests. */
+  draftReads?: { revision: string; lines: Set<number> };
   /** Deps whose usage guide has already been rendered in full (once is enough). */
   renderedGuides: Set<string>;
   /** The existing object's source, as last rendered in full. Shown once — it is the one thing the agent has not seen. */
@@ -1356,6 +1361,26 @@ When invited to a Sprint Plan, describe the concrete authoring or modification I
     const handler = this.actionField(action, ['handler', 'name', 'method']) as string | undefined;
     const grep = this.actionField(action, ['grep', 'search', 'pattern']) as string | undefined;
     const lineRange = this.actionField(action, ['lineRange', 'lines', 'range']);
+    const lineRanges = this.actionField(action, ['lineRanges']);
+
+    // A change spanning a widget, its handler and a reset method can need
+    // several small windows of the same draft. Resolve them in one action.
+    if (lineRanges !== undefined) {
+      const rows = base.split('\n');
+      const chosen = new Set<number>();
+      const invalid = { ok: false, summary: 'read_draft: bad lineRanges',
+        error: `Supply 1–${MAX_DRAFT_RANGES} ranges like ["12-20","45-50"] within lines 1–${rows.length}.` };
+      if (!Array.isArray(lineRanges) || !lineRanges.length || lineRanges.length > MAX_DRAFT_RANGES) return invalid;
+      for (const range of lineRanges) {
+        const match = typeof range === 'string' && /^(\d+)\s*-\s*(\d+)$/.exec(range.trim());
+        if (!match) return invalid;
+        const start = Number(match[1]), end = Number(match[2]);
+        if (start < 1 || end < start || end > rows.length) return invalid;
+        for (let n = start; n <= end; n++) chosen.add(n);
+      }
+      return { ok: true, summary: `read_draft: lines ${lineRanges.join(', ')}`,
+        data: [...chosen].sort((a, b) => a - b).map(n => `${n}\t${rows[n - 1]}`).join('\n') };
+    }
 
     if (handler) {
       const parsed = this.parseHandlerMembers(base);
@@ -3730,10 +3755,10 @@ ${source}
 
     this.on('agentAct', async (msg: AbjectMessage) => {
       await this.requireTaskRuntime(msg,this.agentAbjectId);
-      const { taskId, action, batchRemaining } = msg.payload as {
-        taskId: string; step: number; action: AgentAction; batchRemaining?: number;
+      const { taskId, action, batchRemaining, pageChars } = msg.payload as {
+        taskId: string; step: number; action: AgentAction; batchRemaining?: number; pageChars?: number;
       };
-      return this.handleAct(taskId, action, msg.routing.from, batchRemaining ?? 0);
+      return this.handleAct(taskId, action, msg.routing.from, batchRemaining ?? 0, pageChars);
     });
 
     this.on('agentPhaseChanged', async () => { /* no-op */ });
@@ -4442,10 +4467,11 @@ ${source}
     for (const t of state.turnLog) {
       if (t.action !== 'read_draft' || !t.ok) continue;
       const what = t.summary.replace(/^read_draft:\s*/, '');
-      const range = what.match(/^lines (\d+)-(\d+)/);
-      if (range) {
-        const a = Number(range[1]), b = Number(range[2]);
-        for (const s of spans) if (s.sl <= b && s.el >= a) read.add(s.name);
+      if (what.startsWith('lines ')) {
+        for (const range of what.matchAll(/(\d+)\s*-\s*(\d+)/g)) {
+          const a = Number(range[1]), b = Number(range[2]);
+          for (const s of spans) if (s.sl <= b && s.el >= a) read.add(s.name);
+        }
       } else if (spans.some(s => s.name === what)) {
         read.add(what);
       }
@@ -4685,7 +4711,7 @@ ${source}
 
   // ── Observe / Act ─────────────────────────────────────────────────────
 
-  private async handleObserve(taskId: string, budget?: DecisionMemo['budget']): Promise<{ observation: string; tier: string; llmContent?: ContentPart[] }> {
+  private async handleObserve(taskId: string, budget?: DecisionMemo['budget']): Promise<{ observation: string; tier: string; llmContent?: ContentPart[]; current?: boolean }> {
     // Look up by AgentAbject-assigned ticketId; AgentAbject calls back with the
     // taskId we sent on startTask, so look for an entry whose state matches.
     // Since we keyed by ticketId, find by taskId-in-context: AgentAbject passes
@@ -4710,7 +4736,13 @@ ${source}
     );
     const advice = memo.advice && memo.advice.turn >= extra.state.turn - 1 ? memo.advice.lines : [];
     memo.advice = undefined;
-    const observation = this.renderObservation(extra.state, advice);
+    // Only the outline, checks and gate are repeated. Preserve first looks,
+    // guides, review findings and screenshots when a later observation arrives.
+    const state = extra.state;
+    const current = !!state.renderedSource && state.renderedSource === (state.draftSource ?? state.targetSource)
+      && state.renderedTargetSource === state.targetSource && !state.pendingAdvice
+      && ![...state.deps.values()].some(d => d.usageGuide && !state.renderedGuides.has(d.depName));
+    const observation = this.renderObservation(state, advice);
 
     // A screenshot staged by the previous act rides in as an image part, and
     // judging a rendered image is a reasoning step — force the smart tier so
@@ -4724,7 +4756,7 @@ ${source}
       return { observation, tier: 'smart', llmContent };
     }
 
-    return { observation, tier: tierJob ? await tierJob : this.chooseObserveTier(extra.state) };
+    return { observation, current, tier: tierJob ? await tierJob : this.chooseObserveTier(extra.state) };
   }
 
   /**
@@ -4780,7 +4812,7 @@ ${source}
    * between). Staging ops use it to keep the edit set OPEN: the syntax and call
    * checks run once, on the last edit of the response, instead of after each one.
    */
-  private async handleAct(taskId: string, action: AgentAction, _callerId: AbjectId, batchRemaining = 0): Promise<AgentActionResult> {
+  private async handleAct(taskId: string, action: AgentAction, _callerId: AbjectId, batchRemaining = 0, pageChars?: number): Promise<AgentActionResult> {
     const extra = this.tasks.get(taskId);
     if (!extra) {
       return { success: false, error: 'No active task' };
@@ -4886,6 +4918,31 @@ ${source}
     }
 
     if (action.action === 'read_guide' && res.ok && typeof res.data === 'string') return bulkAwareResult(res.data);
+    if (action.action === 'read_draft' && res.ok && typeof res.data === 'string') {
+      // The caller explicitly requested this page. Sending it as ordinary
+      // data JSON-escapes the code and turns a large slice into a preview.
+      const source = state.draftSource ?? state.targetSource;
+      const data: { draftSlice: string; repeated?: boolean; advice?: string } = { draftSlice: res.summary };
+      if (source && /^\d+\t/.test(res.data) && !res.summary.startsWith('read_draft: grep ')) {
+        const revision = sourceFingerprint(source);
+        if (state.draftReads?.revision !== revision) state.draftReads = { revision, lines: new Set() };
+        const seen = state.draftReads.lines;
+        const before = seen.size;
+        // A page can overflow into read_chunk. Only credit complete lines in
+        // the part AgentAbject will show, leaving the unseen suffix novel.
+        const visible = pageChars !== undefined && res.data.length > pageChars
+          ? res.data.slice(0, Math.max(0, res.data.lastIndexOf('\n', pageChars)))
+          : res.data;
+        for (const row of visible.matchAll(/^(\d+)\t/gm)) seen.add(Number(row[1]));
+        if (visible && seen.size === before) {
+          data.repeated = true;
+          if (state.kind === 'modify') {
+            data.advice = 'Already read from the unchanged draft. Stage the smallest supported edit_source now with more:true, then inspect the next section. Only deploy after the whole change passes checks.';
+          }
+        }
+      }
+      return { success: true, data, payload: res.data, payloadMode: 'page' };
+    }
     return { success: res.ok, data: res.data, error: res.error };
   }
 
@@ -4974,10 +5031,12 @@ ${source}
         lines.push('Shown in full once. Change it by member name with edit_source; re-read any member with read_draft({handler:"name"}).');
       } else {
         lines.push(`EXISTING SOURCE of ${targetLabel} (${n} lines — LIVE code, too large to inline)`);
-        lines.push(this.sourceOutline(state.targetSource));
-        const relevance = this.relevanceLine(state, state.targetSource);
-        if (relevance) { lines.push(relevance); relevanceShown = true; }
-        lines.push('Read any member with read_draft({handler:"name"}) before you change it.');
+        if (state.draftSource && state.draftSource !== state.targetSource) {
+          lines.push(this.sourceOutline(state.targetSource));
+          const relevance = this.relevanceLine(state, state.targetSource);
+          if (relevance) { lines.push(relevance); relevanceShown = true; }
+        }
+        lines.push('The target is loaded. Use read_draft for the relevant section, then stage its edit_source before reading the next section.');
       }
       state.renderedTargetSource = state.targetSource;
       lines.push('');
@@ -5250,7 +5309,7 @@ Your local actions are the supported way to create and modify Abjects: they carr
 
   Rewriting four methods is ONE \`edit_source\` with four edits, not four actions, and a one-line fix is one entry. The set is all-or-nothing: if any edit fails to find its target, nothing is staged and every failure is reported together, so the draft is never left half-changed.
 - \`read_guide({name})\` — retrieve the retained Ask answers for a collaborator, even after conversation compaction. Ask again when assumptions or capabilities change.
-- \`read_draft({handler?, lineRange?, grep?})\` — read the CURRENT source exactly as it stands. No args → the member outline. \`{handler:"name"}\` → that member's exact text, line-numbered. \`{lineRange:"a-b"}\` / \`{grep:"pattern"}\` → those lines. Read-only: it stages nothing; use it to resolve a concrete uncertainty. Use it to look at a member you are about to rewrite, or one a check named. Read related members as needed to understand the change; avoid repeating an unchanged read without a new question.
+- \`read_draft({handler?, lineRange?, lineRanges?, grep?})\` — read the current staged source, or the loaded target before the first edit. No args gives the outline. Use \`{handler:"name"}\`, \`{lineRange:"a-b"}\` or \`{grep:"pattern"}\`. For related sections use \`{lineRanges:["12-25","82-99","250-260"]}\` (up to ${MAX_DRAFT_RANGES} ranges in ONE step). Copy text after each line number and tab. Registry.getSource sees only live code.
 - \`draft_via_llm({kind: "manifest" | "source", instructions})\` — ask an LLM to draft for you. It sees current loop state. Use when authoring a brand-new manifest or source from scratch is too large for one think-step. Do NOT use this for modifications of existing objects — use \`edit_source\` instead, since the LLM consistently truncates "preserve everything else" rewrites.
 - \`compile()\` / \`validate_calls()\` / \`review_semantics()\` — the checks, available explicitly but **rarely worth a step**: they run on their own (see *Checks run themselves*, below).
 - \`deploy_spawn({ folder?, tags?, loading? })\` — deploy the staged drafts as a NEW Abject. Internally messages Factory.spawn with the manifest, source, and the right owner / parent / registryHint, then keeps it in AbjectStore. The staged drafts are read from loop state; the payload says where it lives: \`folder\` (e.g. "user/recipes", a group named for what it is about), \`tags\` (words for search and filtering), \`loading\` ("boot" to run with the workspace, the default; "needed" to sleep until looked up or shown, right for things shown on demand such as cards).
@@ -5450,7 +5509,7 @@ A model that lives in the object stays available once this task ends: the object
 
 The TASK section gives the kind, target (if any), and goal.
 The KNOWN OBJECTS section is everything you have learned via \`describe\` / \`ask\` so far. Method names listed there are the only valid names — copy them verbatim. Each usage guide is printed once, the turn it is learned; after that the observation points back to it rather than re-pasting it.
-The SOURCE section shows the code in full ONCE — the first time there is code to show (for a modify, the existing object's code). After that you get a SOURCE OUTLINE: every member with its line range. The full text is not re-pasted every turn. Conversation content can be compacted; the current source remains available through read_draft. When you need a member's exact current text, \`read_draft({handler:"name"})\` gives it to you.
+SOURCE OUTLINE means the target is already loaded. For a large modification, read just the sections for one coherent edit and immediately stage it with \`edit_source({edits, more:true})\`. Read the next section from the updated draft and repeat. This protects your work across context compaction. Omit \`more\` on the last edit, then deploy and verify. Avoid collecting all the source before starting.
 The DRAFTS section shows what manifest / source you have staged, and whether that source is deployed (live) or has undeployed edits.
 The CHECKS section shows the automatic syntax / call / semantic verdicts on the staged source, or says they are deferred because your edit set is still open.
 The RECENT TURNS section is your action log so you remember what you have already done.

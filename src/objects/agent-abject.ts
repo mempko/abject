@@ -31,6 +31,7 @@ import {
   requireNonNegative,
 } from '../core/contracts.js';
 import type { JobResult } from './job-manager.js';
+import { classifyPatternPriority } from './prompt-diet.js';
 import { PROFILE_TAG } from '../core/knowledge.js';
 import type { EntryEvidence } from '../core/learning.js';
 import { confidenceOf, contextKey, isReadOperation, type Confidence } from '../core/surprise.js';
@@ -819,6 +820,12 @@ const AGENT_INTERFACE: InterfaceId = 'abjects:agent-abject';
  */
 const STEP_EXTENSION = 10;
 const MAX_STEP_EXTENSIONS = 2;
+/** Recent actions used to distinguish progress from repeated evidence. */
+const PROGRESS_WINDOW_STEPS = 12;
+const MIN_PROGRESS_SAMPLES = 6;
+const MIN_PROGRESS_SHARE = 0.5;
+const MIN_DISTINCT_LEGACY_ACTIONS = 3;
+const EVIDENCE_READS_BEFORE_NUDGE = 3;
 
 /** The shape of a task the budget helpers below read. */
 interface StepBudgetView {
@@ -842,8 +849,9 @@ export function stepProgress(task: StepBudgetView): { progressing: boolean; nove
   const progress = task.progressHistory;
   const novel = progress?.filter(p => p.novel).length ?? distinctOk;
   const progressing = progress?.length
-    ? progress.length >= 6 && novel >= Math.ceil(progress.length / 2)
-    : history.length >= 6 && okSignatures.length * 2 >= history.length && distinctOk >= 3;
+    ? progress.length >= MIN_PROGRESS_SAMPLES && novel >= Math.ceil(progress.length * MIN_PROGRESS_SHARE)
+    : history.length >= MIN_PROGRESS_SAMPLES && okSignatures.length >= history.length * MIN_PROGRESS_SHARE
+      && distinctOk >= MIN_DISTINCT_LEGACY_ACTIONS;
   return { progressing, novel };
 }
 
@@ -1139,6 +1147,18 @@ export class AgentAbject extends Abject {
    * which truncation at ordinary caps would gut.
    */
   private static readonly PATTERN_ENTRY_CHAR_CAP = 3000;
+  /** Leave room for tool results in the soft window. Assigned patterns are always shown. */
+  private static readonly PATTERN_WINDOW_SHARE = 0.06;
+  private static readonly FULL_MATCHES_WHEN_CROWDED = 2;
+
+  /** Each recoverable section gets a share of the soft budget. The floor
+   * keeps even a small window useful for finding the original messages. */
+  private static readonly BRIEFING_SECTION_SHARE = 0.025;
+  private static readonly MIN_BRIEFING_SECTION_CHARS = 1200;
+  private static readonly BRIEFING_RECENT_MESSAGES = 3;
+  private static readonly BRIEFING_MESSAGE_CHARS = 500;
+  private static readonly BRIEFING_LINKED_GOALS = 10;
+  private static readonly BRIEFING_RECENT_TASKS = 8;
 
   /**
    * How long a submit_job may go without progress: a day. A job may wait on
@@ -1150,6 +1170,8 @@ export class AgentAbject extends Abject {
   private static readonly JOB_KEEPALIVE_MS = 30_000;
   /** Cap on a job result entering the conversation (a floor; see jobResultLimit); jobs should aggregate. */
   private static readonly SUBMIT_JOB_RESULT_CAP = 20000;
+  /** Identify a source projection after its body moves out of active context. */
+  private static readonly SOURCE_JOB_DESCRIPTION_CHARS = 160;
 
   /** Active task entry during LLM streaming -- links llmChunk events to the right ticket. */
   /**
@@ -3053,6 +3075,7 @@ The registered object must implement these handlers to participate in the agent 
         taskId: entry.state.id,
         step: entry.state.step,
         action: entry.state.action,
+        pageChars: this.chunkLimit(entry),
         batchRemaining: entry.pendingActions?.length ?? 0,
       }),
       entry.config.timeout,
@@ -4008,6 +4031,7 @@ The registered object must implement these handlers to participate in the agent 
               await this.checkpointSession(entry);
               if (cancelledExternally()) break;
               let observed: AgentActionResult = { success: false, error: 'Job did not execute' };
+              let sourceRevision: string | undefined;
               const code = task.action.code as string | undefined;
               const description = (task.action.description as string) ?? 'agent pipeline';
               if (!code || code.trim().length === 0) {
@@ -4046,7 +4070,7 @@ The registered object must implement these handlers to participate in the agent 
                     // submitJob replies with a JobResult envelope even for
                     // failed jobs; unwrap it so the conversation carries the
                     // job's actual return value, not the envelope.
-                    const jobReply = await this.request<{ status?: string; result?: unknown; error?: string }>(
+                    const jobReply = await this.request<JobResult>(
                       request(this.id, jmId, 'submitJob', {
                         description,
                         code, taskId: task.id,
@@ -4088,13 +4112,27 @@ The registered object must implement these handlers to participate in the agent 
                       let rendered = value === undefined || value === null
                         ? '(no result — return a value from the job code)'
                         : typeof value === 'string' ? value : JSON.stringify(value);
+                      sourceRevision = jobReply.sourceRevision;
+                      // Keep the original projection before clipping its display.
+                      // A continuation can then read the missing tail without another getSource.
+                      const payloadId = sourceRevision && rendered.length > AgentAbject.ELISION_MIN_CHARS
+                        ? this.storePayload(entry, rendered, 'result') : undefined;
                       const resultLimit = this.jobResultLimit(entry);
                       if (rendered.length > resultLimit) {
                         rendered = rendered.slice(0, resultLimit)
-                          + `\n[... job result truncated at ${resultLimit} chars — aggregate inside the job next time ...]`;
+                          + (payloadId
+                            ? `\n[Source result continues with read_chunk id=${payloadId} offset=${resultLimit}]`
+                            : `\n[... job result truncated at ${resultLimit} chars — aggregate inside the job next time ...]`);
                       }
                       log.info(`[${agentName}] submit_job "${shown(description.slice(0, 60), entry.private)}" completed (${rendered.length} chars)`);
-                      task.llmMessages.push({ role: 'user', content: `[Job Result] ${rendered}` });
+                      const content = `[Job Result] ${rendered}`;
+                      if (payloadId) {
+                        task.llmMessages.push({ role: 'user', content, retainedPage: {
+                          payloadId, compact: `[Source result retained as ${payloadId}. Recover with read_chunk id=${payloadId}] ${description.slice(0, AgentAbject.SOURCE_JOB_DESCRIPTION_CHARS)}`,
+                        } });
+                      } else {
+                        task.llmMessages.push({ role: 'user', content });
+                      }
                     }
                   } else {
                     observed = { success: false, error: 'JobManager not available' };
@@ -4111,6 +4149,9 @@ The registered object must implement these handlers to participate in the agent 
               if (cancelledExternally()) { entry.outstandingOperation = undefined; break; }
               task.lastResult = observed;
               await this.recordPrediction(entry);
+              // Jobs re-enter thinking directly, bypassing the usual act phase.
+              // Account for them before the step-extension decision sees stale progress.
+              this.recordProgress(entry, sourceRevision);
               entry.outstandingOperation = undefined;
               await this.checkpointSession(entry);
               // Consume the pending observation/result: submit_job chains
@@ -4180,7 +4221,7 @@ The registered object must implement these handlers to participate in the agent 
             const actResult: AgentActionResult = refusal ? { success: false, error: refusal } : await this.executeStep(
               entry,
               `[${agentName}] ${desc} (step ${task.step + 1})`,
-              `return await call('${entry.agentId}', 'agentAct', { taskId: '${task.id}', step: ${task.step}, action: __agentAction, batchRemaining: ${entry.pendingActions?.length ?? 0} })`,
+              `return await call('${entry.agentId}', 'agentAct', { taskId: '${task.id}', step: ${task.step}, action: __agentAction, pageChars: ${this.chunkLimit(entry)}, batchRemaining: ${entry.pendingActions?.length ?? 0} })`,
               async () => this.actStep(entry),
               { __agentAction: task.action },
             );
@@ -4292,11 +4333,11 @@ The registered object must implement these handlers to participate in the agent 
    * same result, inject a one-time steering message nudging the agent to change
    * strategy or fail cleanly. Fires once per distinct repeated pattern.
    */
-  private recordProgress(entry: TaskEntry): void {
+  private recordProgress(entry: TaskEntry, sourceRevision?: string): void {
     const task = entry.state, action = task.action!;
     const operation = String(action.method ?? action.tool ?? action.action);
     const narration = (entry.config?.intermediateActions ?? []).includes(action.action);
-    const readOnly = /^(read|list|get|find|search|discover|describe|ask|inspect|recall)(?:$|[_A-Z])/.test(operation)
+    const readOnly = !!sourceRevision || /^(read|list|get|find|search|discover|describe|ask|inspect|recall)(?:$|[_A-Z])/.test(operation)
       || ['read_chunk', 'read_context', 'read_draft', 'read_guide'].includes(action.action)
       || (['bash', 'shell'].includes(action.action) && /^(?:git (?:diff|status|log|show)|cat |rg |grep |sed |ls )/.test(String(action.command ?? '').trim()));
     const kind = narration ? 'narration' : readOnly ? 'evidence' : 'action';
@@ -4315,10 +4356,13 @@ The registered object must implement these handlers to participate in the agent 
     // Two inexpensive independent hashes, so the bounded history retains no bodies.
     let h1 = 2166136261, h2 = 5381;
     for (let i = 0; i < raw.length; i++) { h1 = Math.imul(h1 ^ raw.charCodeAt(i), 16777619); h2 = Math.imul(h2, 33) ^ raw.charCodeAt(i); }
-    const fingerprint = kind === 'evidence' && !metadataOnly ? `${raw.length}:${h1 >>> 0}:${h2 >>> 0}` : this.actionSignature(task);
+    const fingerprint = sourceRevision ? `source:${sourceRevision}`
+      : (kind === 'evidence' || action.action === 'submit_job') && !metadataOnly
+        ? `${raw.length}:${h1 >>> 0}:${h2 >>> 0}` : this.actionSignature(task);
     const history = (task.progressHistory ??= []);
     const success = result?.success === true;
-    const novel = success && kind !== 'narration' && !metadataOnly && !!raw && !history.some(p => p.fingerprint === fingerprint && p.kind === kind && p.success);
+    const covered = action.action === 'read_draft' && value?.repeated === true;
+    const novel = success && kind !== 'narration' && !covered && !metadataOnly && !!raw && !history.some(p => p.fingerprint === fingerprint && p.kind === kind && p.success);
     const activity = (task.activity ??= { actions: 0, evidenceReads: 0, repeatedEvidence: 0, progressUpdates: 0, failures: 0 });
     activity.actions++;
     if (!success) activity.failures++;
@@ -4328,12 +4372,16 @@ The registered object must implement these handlers to participate in the agent 
       if (!metadataOnly && success && !novel) activity.repeatedEvidence++;
     }
     history.push({ fingerprint, kind, success, novel });
-    if (history.length > 12) history.shift();
-    if (kind === 'evidence' && !metadataOnly && history.filter(p => p.kind === kind && p.fingerprint === fingerprint).length >= 3) {
+    if (history.length > PROGRESS_WINDOW_STEPS) history.shift();
+    if (kind === 'evidence' && !metadataOnly
+      && history.filter(p => p.kind === kind && p.fingerprint === fingerprint).length >= EVIDENCE_READS_BEFORE_NUDGE) {
       const key = `evidence:${fingerprint}`;
       if (!(task.nudgedSignatures ??= []).includes(key)) {
         task.nudgedSignatures.push(key);
-        task.llmMessages.push({ role: 'user', content: '[Repeated evidence] Recent reads returned the same evidence despite differing requests. Reuse the retained result. Identify the remaining uncertainty and choose a discriminating observation, Ask the owner for help, or proceed from the findings. Reading related sources is appropriate when it adds evidence; no edit is required merely to show activity.' });
+        task.llmMessages.push({ role: 'user', content: sourceRevision
+          ? '[Repeated source read] Your jobs keep fetching the same live source revision. Use the slices already returned.'
+            + (entry.config.actions?.includes('edit_source') ? ' For a modification, stage one small edit_source with more:true, then use read_draft with lineRanges for the next section. Registry.getSource cannot show staged edits.' : '')
+          : '[Repeated evidence] Recent reads returned the same evidence despite differing requests. Reuse the retained result. Identify the remaining uncertainty and choose a discriminating observation, Ask the owner for help, or proceed from the findings. Reading related sources is appropriate when it adds evidence; no edit is required merely to show activity.' });
       }
     }
     this.trackFileReadLoop(entry);
@@ -4478,7 +4526,7 @@ The registered object must implement these handlers to participate in the agent 
     const history = (task.actionHistory ??= []);
     history.push(sig);
     // Keep the window bounded — only recent behaviour matters for "stuck".
-    if (history.length > 12) history.shift();
+    if (history.length > PROGRESS_WINDOW_STEPS) history.shift();
 
     const occurrences = history.filter(s => s === sig).length;
     const failing = !task.lastResult?.success;
@@ -5628,8 +5676,27 @@ The registered object must implement these handlers to participate in the agent 
         lines.push(line);
       }
 
+      // These blocks are pinned for every turn. Bound the recoverable history
+      // before it can crowd out code and tool results. Intent, live notes and
+      // the task's own contract stay intact.
+      const soft = entry?.contextBudget?.soft ?? conversationBudget(null).soft;
+      const section = Math.max(AgentAbject.MIN_BRIEFING_SECTION_CHARS, Math.floor(soft * AgentAbject.BRIEFING_SECTION_SHARE));
       let ctx = `\n\n## Goal Progress\nGoal: "${goal?.title ?? goalId}"`;
-      if (goal?.conversationContext) ctx += `\n\n## Originating Conversation\n${JSON.stringify(goal.conversationContext)}\nRead full referenced data before acting on a prior selection. Context remains available even when your task consumes other scratchpad keys.`;
+      if (goal?.conversationContext) {
+        const conversation = JSON.stringify(goal.conversationContext);
+        const brief = goal.conversationContext as {
+          recentMessages?: Array<{ id: string; role: string; content: string; sourceGoalId?: string }>;
+          sourceGoalIds?: string[];
+        };
+        const shown = conversation.length <= section ? conversation : JSON.stringify({
+          recentExcerpts: brief.recentMessages?.slice(-AgentAbject.BRIEFING_RECENT_MESSAGES).map(m => ({
+            id: m.id, role: m.role, sourceGoalId: m.sourceGoalId, excerpt: m.content.slice(0, AgentAbject.BRIEFING_MESSAGE_CHARS),
+          })),
+          sourceGoalIds: brief.sourceGoalIds?.slice(-AgentAbject.BRIEFING_LINKED_GOALS),
+          readMore: 'Use read_context for the full historical index and read_context with messageId or sourceGoalId for details.',
+        });
+        ctx += `\n\n## Originating Conversation\n${shown}\nRead full referenced data before acting on a prior selection. Context remains available even when your task consumes other scratchpad keys.`;
+      }
       // The user's intent (goal description) — without this, the agent only
       // sees the short title and its individual task description, missing the
       // surrounding context of WHY the work is being done. Adding the
@@ -5639,7 +5706,15 @@ The registered object must implement these handlers to participate in the agent 
       if (goal?.description && goal.description.trim() && goal.description.trim() !== (goal.title ?? '').trim()) {
         ctx += `\nUser's intent:\n${goal.description}`;
       }
-      ctx += `\nTasks:\n${lines.join('\n')}`;
+      const history = lines.join('\n');
+      if (history.length <= section) {
+        ctx += `\nTasks:\n${history}`;
+      } else {
+        const recent = lines.slice(-AgentAbject.BRIEFING_RECENT_TASKS);
+        const excerptChars = Math.floor(section / recent.length);
+        ctx += `\nRecent tasks (excerpts of ${tasks.length}, full outcomes via GoalManager.getTasksForGoal):\n`
+          + recent.map(line => line.slice(0, excerptChars)).join('\n');
+      }
       ctx += `\n\nUse this progress to guide your actions. If tasks have failed, consider whether to retry with a different approach (replan) or work with partial results.`;
       if (notes.length > 0) {
         ctx += `\n\n## The User's Notes on This Goal\nThe user sent these while the goal was running, oldest first. They are newer than the plan, so where one differs from your task description, follow the note and say in your result what you did differently because of it.\n${notes.map(n => `- "${n.note}"`).join('\n')}`;
@@ -5662,9 +5737,8 @@ The registered object must implement these handlers to participate in the agent 
         }
       }
 
-      // Scratchpad rendering: when the current task declared consumes, show only
-      // those keys (full values). Otherwise fall back to the full scratchpad dump
-      // for backward compatibility with tasks that have no contract.
+      // Always keep the values requested by this task. Other scratchpad data
+      // can be retrieved by key if it would take up too much of every turn.
       const scratchpad = goal?.scratchpad;
       if (scratchpad && Object.keys(scratchpad).length > 0) {
         if (currentConsumes.length > 0) {
@@ -5674,18 +5748,30 @@ The registered object must implement these handlers to participate in the agent 
           }
           const missing = currentConsumes.filter(k => !(k in scratchpad));
           if (Object.keys(consumed).length > 0) {
-            ctx += `\n\n## Shared Goal Data (consumed keys)\nValues at the scratchpad keys this task consumes.\n\`\`\`json\n${JSON.stringify(consumed, null, 2)}\n\`\`\``;
+            ctx += `\n\n## Shared Goal Data (consumed keys)\nValues at the scratchpad keys this task consumes.\n\`\`\`json\n${JSON.stringify(consumed)}\n\`\`\``;
           }
           if (missing.length > 0) {
             ctx += `\n\nConsumed keys not included in this briefing (retrieve before treating as missing): ${missing.join(', ')}. Earlier tasks should have produced these; if they are missing, the auto-mirror at tasks/<taskId>/result may hold the raw completion output as a fallback.`;
           }
         } else {
-          ctx += `\n\n## Shared Goal Data (scratchpad)\nOther agents working on this goal have shared the following data. Add your own findings with \`call("GoalManager", "writeGoalData", {goalId, key, value})\` (a GoalManager method, not a top-level action verb).\n\`\`\`json\n${JSON.stringify(scratchpad, null, 2)}\n\`\`\``;
+          const shared = JSON.stringify(scratchpad);
+          ctx += shared.length <= section ? `\n\n## Shared Goal Data (scratchpad)\n\`\`\`json\n${shared}\n\`\`\``
+            : '\nShared values available through GoalManager.readGoalData({goalId,key}).';
         }
       }
 
-      if (goal?.scratchpadIndex?.length) ctx += `\nScratchpad index (${goal.scratchpadKeyCount} keys; first 100 shown): ${goal.scratchpadIndex.join(', ')}. Read complete values with GoalManager.readGoalData({goalId,key}).`;
-      if (goal?.omitted?.length) ctx += `\nValues omitted from this briefing: ${goal.omitted.join(', ')}. Retrieve consumed values before relying on them.`;
+      const keys = [...new Set([...Object.keys(scratchpad ?? {}), ...(goal?.omitted ?? []), ...(goal?.scratchpadIndex ?? [])])];
+      if (keys.length) {
+        const visible = keys.join(', ').length <= section ? keys : keys.filter(k => !/^(learning|tasks)\//.test(k) && k !== 'resources');
+        let index = '';
+        for (const key of visible) {
+          const item = index ? ', ' + key : key;
+          if (index.length + item.length > section) break;
+          index += item;
+        }
+        ctx += `\nScratchpad index (${goal?.scratchpadKeyCount ?? keys.length} keys, selected names): ${index}. List all via GoalManager.getGoal and read values with GoalManager.readGoalData({goalId,key}).`;
+      }
+      if (goal?.omitted?.length && currentConsumes.length) ctx += `\nValues omitted from this briefing: ${goal.omitted.join(', ')}. Retrieve consumed values before relying on them.`;
       return ctx;
     } catch {
       return '';
@@ -5889,6 +5975,24 @@ The preview often answers the question on its own — when it does, just act.`, 
           add('knowledge', kb, false);
         }
 
+        if (patterns.length > 0) {
+          // Keep assigned guidance and the strongest matches in a crowded
+          // prompt. A pointer can be recalled by id, but is not evidence that
+          // the agent has seen or applied the corresponding pattern.
+          const limit = (entry.contextBudget?.soft ?? conversationBudget(null).soft) * AgentAbject.PATTERN_WINDOW_SHARE;
+          const chars = patterns.reduce((n, p) => n + Math.min(p.content.length, AgentAbject.PATTERN_ENTRY_CHAR_CAP), 0);
+          if (chars > limit) {
+            const priority = classifyPatternPriority(patterns.map(p => ({
+              id: p.id, title: p.title, content: p.content,
+              source: assigned.some(a => a.id === p.id) ? 'assigned' : 'matched',
+              via: p.via === 'matched' ? undefined : p.via,
+            })), 'lean', { maxFullMatched: AgentAbject.FULL_MATCHES_WHEN_CROWDED });
+            const pointers = patterns.filter((_, i) => priority[i].mode === 'pointer');
+            patterns = patterns.filter((_, i) => priority[i].mode === 'full');
+            if (pointers.length) add('pattern-index', '\n\n## More patterns (recall by id before using)\n'
+              + pointers.map(e => `- ${sanitizeInjectedFact(e.title)} (id=${e.id})`).join('\n'), false);
+          }
+        }
         if (patterns.length > 0) {
           let block = '\n\n## Patterns\nThis workspace\'s generative pattern language (Alexander/Coplien-style): proven shapes for how work here gets done. Each pattern\'s Context section says when it applies, its Forces say what goes wrong naively, and its Therefore resolves them; patterns marked "linked-from" arrived through the Links of a matched pattern, and patterns marked "assigned by the plan" are the ones the goal\'s plan chose for this task. Apply the patterns whose context holds for this task, and declare each one on the actions it shapes.\n';
           for (const e of patterns) {
@@ -7538,6 +7642,9 @@ This task belongs to a goal whose id is \`${entry.goalId}\` — you never need t
   private pageRangeKey(action: AgentAction | undefined, resultData?: unknown): string | undefined {
     if (!action) return undefined;
     const data = resultData && typeof resultData === 'object' ? resultData as Record<string, unknown> : undefined;
+    if (action.action === 'read_draft' && typeof data?.draftSlice === 'string') {
+      return JSON.stringify(['read_draft', data.draftSlice]);
+    }
     if (action.action === 'read') {
       const filePath = (typeof data?.path === 'string' && data.path.trim())
         || (typeof action.path === 'string' && action.path.trim())
