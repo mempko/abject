@@ -13,6 +13,7 @@ modules in other languages, web routes, workspace profiles.
 - **WASM_ABI.md**: the host/guest contract for abjects compiled to WebAssembly: module exports, host imports, the JSON envelope protocol, the `wasm:sha256:` source ref, and the package format.
 - **WEB_GATEWAY.md**: the HTTP gateway: serving abjects as JSON method routes, or in `http` mode as whole HTTP requests (pages, sign-in, cookies, webhooks), access and tokens, and what the gateway keeps for itself.
 - **WORKSPACE_PROFILES.md**: which built-in objects and packages a workspace gets: the `default` and `service` profiles, `profiles.json`, packages joining profiles, the headless edition, and restarts.
+- **design/permission-modes.html**: design proposal for permission modes as capabilities.
 
 ## Code-level architecture
 

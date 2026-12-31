@@ -583,6 +583,11 @@ ChatBrowser, the roster window, is under Per-workspace UI.
 | `ui-kit.ts` | Pure style, text and scene helpers for system windows |
 | `dock-style.ts` | Shared styling for the dock's section providers (GlobalToolbar, WorkspaceSwitcher, Taskbar) |
 | `data-dir-layout.ts` | Where FileSystem and CollectionStore keep data in the data directory (`ws-<id>/files`, `ws-<id>/collections.db`), and the one-time move of what older builds left under `~/.abject` |
+| `workspace-snapshots.ts` | Workspace file snapshots and `/undo` restore helpers (ExternalCreator, CliServer) |
+| `agent-cache-telemetry.ts` | Prompt-cache hit/miss and token telemetry tracking per agent turn (AgentAbject) |
+| `trace-archive.ts` | Lossless per-task turn/message trace archives with privacy-gated transcript reconstruction (AgentAbject, TaskReviewer) |
+| `message-healing.ts` | Provider-fault classification, conversation message healing, and per-task compaction circuit breaker (AgentAbject) |
+| `pending-questions.ts` | PendingQuestionTracker and explicit-consent dialog outcome handling for `ask_user` prompts through DialogBroker (AgentAbject) |
 
 ### Tests
 
