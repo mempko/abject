@@ -1,0 +1,701 @@
+<!doctype html>
+<html lang='en'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>Permission modes as capabilities — Abject design proposal</title>
+<style>
+  :root { --bg:#fbfaf7; --ink:#1d1d1f; --muted:#666; --line:#ddd8cc; --accent:#5b3fd1; --ok:#1f7a4d; --warn:#a15c00; --bad:#b3261e; --code:#f2efe8; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.55 -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
+  main { max-width: 1080px; margin: 0 auto; padding: 32px 28px 80px; }
+  h1 { font-size: 30px; margin: 0 0 6px; }
+  h2 { font-size: 22px; margin: 44px 0 10px; padding-top: 12px; border-top: 2px solid var(--line); }
+  h3 { font-size: 17px; margin: 26px 0 8px; }
+  p, li { max-width: 78ch; }
+  code, pre { font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; font-size: 13px; }
+  code { background: var(--code); padding: 1px 4px; border-radius: 3px; }
+  pre { background: var(--code); padding: 12px 14px; border-radius: 6px; overflow-x: auto; line-height: 1.45; }
+  .meta { color: var(--muted); font-size: 13px; }
+  .callout { border-left: 4px solid var(--accent); background: #f1edff; padding: 10px 14px; border-radius: 4px; margin: 14px 0; }
+  .callout.warn { border-color: var(--warn); background: #fff4e3; }
+  table { border-collapse: collapse; width: 100%; margin: 10px 0 18px; font-size: 14px; }
+  th, td { border: 1px solid var(--line); padding: 6px 8px; text-align: left; vertical-align: top; }
+  th { background: #efeadf; }
+  .cite { font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: #4b4b9a; white-space: nowrap; }
+  nav.toc { background:#fff; border:1px solid var(--line); border-radius:6px; padding: 10px 18px; margin: 18px 0; }
+  nav.toc ol { margin: 4px 0; }
+  .chain { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin: 12px 0; }
+  .node { background:#fff; border:1px solid var(--line); border-radius:6px; padding:6px 10px; font-size:13px; }
+  .node b { display:block; }
+  .arrow { color: var(--muted); font-size: 18px; }
+  .pill { display:inline-block; border-radius: 999px; padding: 1px 9px; font-size: 12px; font-weight: 600; }
+  .p-plan { background:#e7e3f7; color:#3d2a99; } .p-man { background:#e6eef7; color:#1e4f86; } .p-edit { background:#e3f3ea; color:#1f6a43; } .p-auto { background:#fff0d6; color:#8a4f00; } .p-un { background:#eee; color:#444; } .p-full { background:#fde3e1; color:#9a1f17; }
+  /* --- mockup chrome: dark Abject-desktop style --- */
+  .mock-wrap { display:flex; flex-wrap:wrap; gap: 22px; margin: 16px 0 8px; }
+/* Abject desktop mockups, theme Red Sigil.
+   Every mockup selector is scoped under .win. The one exception is .caption at the end. It is
+   the existing document rule, copied unchanged, so the captions outside the mockups keep their
+   current style.
+   Contrast: the required title-band and primary-action pair, #f6efdb on #d32f22, measures about
+   4.35:1. That is below 4.5:1 for 13-15px text, and no palette token reaches 4.5:1 on #d32f22.
+   The pair is kept as specified; the theme tokens need to change to fix it.
+   Disabled controls (opacity 0.4) are inactive components, so WCAG exempts them from the
+   text-contrast rule. The reason text in the disabled menu row stays at full contrast. */
+
+.win, .win *, .win *::before, .win *::after { box-sizing: border-box; }
+
+.win {
+  background: #101115;
+  color: #e7e1ce;
+  border: 2px solid #8d8778;
+  border-radius: 0;
+  box-shadow: 6px 6px 0 rgba(0,0,0,0.9);
+  overflow: hidden;
+  font-family: "PT Sans", "Helvetica Neue", Arial, sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+  text-align: left;
+}
+.win ::selection { background: rgba(211,47,34,0.32); }
+
+/* ---- title band (always focused) ---- */
+.win .title {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 6px 0 32px;
+  background: #d32f22;
+  color: #f6efdb;
+  font-family: "Oswald", "PT Sans Narrow", "Arial Narrow", sans-serif;
+  font-size: 15px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 1.2px;
+  line-height: 1;
+  white-space: nowrap;
+  border-radius: 0;
+}
+.win .title .sigil {
+  position: absolute;
+  left: 11px;
+  top: 10px;
+  width: 16px;
+  height: 16px;
+  border: 2px solid #f6efdb;
+  border-radius: 50%;
+}
+.win .title .sigil::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 4px;
+  height: 11px;
+  margin: -5.5px 0 0 -2px;
+  background: #5be5a0;
+  border-radius: 50%;
+}
+.win .title .tbtns { display: flex; gap: 4px; margin-left: auto; }
+.win .title .tb {
+  position: relative;
+  display: block;
+  width: 24px;
+  height: 24px;
+  border: 2px solid #f6efdb;
+  border-radius: 0;
+  background: transparent;
+}
+.win .title .tb::before,
+.win .title .tb::after { content: ''; position: absolute; display: block; }
+/* help: a question mark built from lines */
+.win .title .help {
+  background:
+    linear-gradient(#f6efdb, #f6efdb) 9px 15px / 2px 2px no-repeat,
+    linear-gradient(#f6efdb, #f6efdb) 6px 3px / 2px 4px no-repeat;
+}
+.win .title .help::before {
+  left: 6px; top: 3px; width: 8px; height: 7px;
+  border-top: 2px solid #f6efdb;
+  border-right: 2px solid #f6efdb;
+}
+.win .title .help::after {
+  left: 9px; top: 8px; width: 5px; height: 5px;
+  border-top: 2px solid #f6efdb;
+  border-left: 2px solid #f6efdb;
+}
+/* minimize */
+.win .title .min::before { left: 4px; top: 12px; width: 12px; height: 2px; background: #f6efdb; }
+/* maximize */
+.win .title .max::before { left: 4px; top: 4px; width: 12px; height: 12px; border: 2px solid #f6efdb; }
+/* close */
+.win .title .close::before,
+.win .title .close::after { left: 3px; top: 9px; width: 14px; height: 2px; background: #f6efdb; }
+.win .title .close::before { transform: rotate(45deg); }
+.win .title .close::after { transform: rotate(-45deg); }
+
+/* ---- layout ---- */
+.win .body { padding: 12px 14px 14px; }
+.win .row { display: flex; align-items: center; gap: 10px; margin: 10px 0 0; }
+.win .sp { flex: 1; }
+.win .muted { color: #8f8a7b; }
+.win .note { margin-top: 10px; }
+.win b { color: #f3ecd8; font-weight: 700; }
+
+/* ---- pills (only pills are round) ---- */
+.win .pill {
+  display: inline-block;
+  padding: 1px 9px;
+  border: 2px solid currentColor;
+  border-radius: 999px;
+  background: #101115;
+  box-shadow: none;
+  font-family: "PT Sans", "Helvetica Neue", Arial, sans-serif;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 15px;
+  letter-spacing: 0;
+  text-transform: none;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.win .p-plan { color: #8fb8dc; }
+.win .p-man  { color: #a8a292; }
+.win .p-edit { color: #c9a45c; }
+.win .p-auto { color: #5be5a0; }
+.win .p-un   { color: #d9a441; }
+.win .p-full { color: #ff5a48; }
+
+/* ---- buttons ---- */
+.win .btn {
+  display: inline-block;
+  padding: 4px 12px;
+  background: #15161b;
+  border: 2px solid #5c594f;
+  border-radius: 0;
+  box-shadow: 3px 3px 0 rgba(0,0,0,0.9);
+  color: #e7e1ce;
+  font-family: "PT Sans", "Helvetica Neue", Arial, sans-serif;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.3;
+  white-space: nowrap;
+  vertical-align: middle;
+  cursor: default;
+}
+.win .btn.primary { background: #d32f22; border-color: #d32f22; color: #f6efdb; }
+.win .btn.danger { background: #101115; border-color: #d32f22; color: #ff5a48; }
+.win .btn.dis { opacity: 0.4; }
+
+/* ---- fields ---- */
+.win .field {
+  background: #0a0b0e;
+  border: 2px solid #3f3d37;
+  border-radius: 0;
+  padding: 5px 8px;
+  color: #a8a292;
+}
+.win .field:focus-within { border-color: #d32f22; }
+
+/* ---- chat ---- */
+.win .msg {
+  background: #191a1f;
+  color: #e7e1ce;
+  border-radius: 0;
+  padding: 8px 10px;
+  margin: 8px 0;
+}
+.win .msg.me {
+  background: #1f2026;
+  border-left: 2px solid #d32f22;
+  margin-left: 50px;
+}
+
+/* ---- menu ---- */
+.win .menu {
+  width: auto;
+  background: #0a0b0e;
+  border: 2px solid #3f3d37;
+  border-radius: 0;
+  padding: 4px;
+}
+.win .menu .it {
+  padding: 6px 8px;
+  border-left: 2px solid transparent;
+  border-radius: 0;
+  color: #e7e1ce;
+}
+.win .menu .it + .it { margin-top: 2px; }
+.win .menu .it.sel { background: #1f2026; border-left-color: #d32f22; }
+.win .menu .it.dis { cursor: not-allowed; }
+.win .menu .it.dis .pill { opacity: 0.4; }
+.win .menu .it small { display: block; margin-top: 3px; color: #a8a292; font-size: 12px; }
+
+/* ---- tables ---- */
+.win table {
+  width: 100%;
+  border-collapse: collapse;
+  border-spacing: 0;
+  margin: 8px 0 12px;
+  font-size: 13px;
+}
+.win th, .win td {
+  border: 2px solid #26262b;
+  padding: 6px 8px;
+  text-align: left;
+  vertical-align: middle;
+}
+.win th {
+  background: #191a1f;
+  color: #a8a292;
+  font-family: "Oswald", "PT Sans Narrow", "Arial Narrow", sans-serif;
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+}
+.win td { color: #e7e1ce; background: transparent; }
+
+/* ---- code ---- */
+.win code {
+  background: #0a0b0e;
+  color: #e7e1ce;
+  font-family: "JetBrains Mono", "Spline Sans Mono", monospace;
+  font-size: 13px;
+  padding: 1px 5px;
+  border-radius: 0;
+}
+.win pre {
+  margin: 8px 0;
+  padding: 8px 10px;
+  background: #0a0b0e;
+  color: #e7e1ce;
+  border: 2px solid #3f3d37;
+  border-radius: 0;
+  box-shadow: none;
+  font-family: "JetBrains Mono", "Spline Sans Mono", monospace;
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow: auto;
+}
+
+/* ---- tree ---- */
+.win .tree { margin-bottom: 6px; }
+.win .tree div { padding: 5px 0; border-bottom: 2px solid #26262b; }
+.win .tree .l1 { padding-left: 22px; }
+.win .tree .l2 { padding-left: 44px; }
+.win .tree b { font-family: "JetBrains Mono", "Spline Sans Mono", monospace; font-size: 13px; }
+.win .tree .btn { margin-left: 6px; padding: 1px 10px; font-size: 12px; }
+
+/* ---- tags ---- */
+.win .tag {
+  display: inline-block;
+  padding: 1px 6px;
+  background: #101115;
+  border: 2px solid #8d8778;
+  border-radius: 0;
+  color: #a8a292;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 14px;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  vertical-align: middle;
+}
+.win .tag.ok   { border-color: #5be5a0; color: #5be5a0; }
+.win .tag.bad  { border-color: #ff4a3a; color: #ff4a3a; }
+.win .tag.warn { border-color: #d9a441; color: #d9a441; }
+
+/* ---- option groups and radios ---- */
+.win .optgrp {
+  border: 2px solid #26262b;
+  border-radius: 0;
+  padding: 8px 10px;
+  margin: 8px 0;
+}
+.win .optgrp .lbl {
+  margin-bottom: 6px;
+  color: #c9a45c;
+  font-family: "Oswald", "PT Sans Narrow", "Arial Narrow", sans-serif;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 1.2px;
+}
+.win .radio { position: relative; padding: 3px 0 3px 22px; }
+.win .radio::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 7px;
+  width: 12px;
+  height: 12px;
+  border: 2px solid #8d8778;
+  border-radius: 0;
+  background: transparent;
+}
+.win .radio.on::before { background: #d32f22; border-color: #d32f22; }
+
+/* existing document rule, unchanged */
+.caption { font-size: 13px; color: var(--muted); margin: 4px 0 26px; max-width: 90ch; }
+</style>
+</head>
+<body>
+<main>
+
+<h1>Permission modes as capabilities</h1>
+<div class='meta'>Design proposal for review · Abject @ <code>116fbde</code> (Release v0.16.13) · 2026-11-20 · No source code was changed to write this. Every line number below is from that commit; re-grep before editing.</div>
+
+<div class='callout'>
+<b>In one paragraph.</b> Today an Abject chat has no permission mode of its own: tools prompt per call, and the only switches are one global prompt mode, per-project autonomy and trust, and the workspace's access-mode ceiling. This proposal adds a <b>mode grant</b>: a capability, minted and held only by <code>PermissionBroker</code>, that says what its holder may do without asking (<i>reach</i>) and what happens past that (<i>beyond</i>: ask, deny or allow). The broker gives a workspace's <code>ChatManager</code> a grant. ChatManager derives a narrower one for each chat it creates. A chat derives one per agent task, and the task's tools present it back to the broker on every request. A grant can be passed down but never widened. Lowering or revoking a grant immediately narrows everything derived from it. A holder may change its own mode only up to the ceiling it was given. Each receipt names the grant and the chain that authorized it, and approval dialogs offer “switch this chat to Accept edits” instead of asking again on every call.
+</div>
+
+<nav class='toc'><b>Contents</b>
+<ol>
+<li><a href='#today'>What the code does today</a></li>
+<li><a href='#others'>What Claude Code and Codex do</a></li>
+<li><a href='#model'>The proposal: modes, grants and the chain</a></li>
+<li><a href='#rules'>Grant and attenuation rules</a></li>
+<li><a href='#change'>Changing a mode, revocation and lifetime</a></li>
+<li><a href='#resolve'>How a tool presents a grant and how the broker decides</a></li>
+<li><a href='#prompts'>How this replaces per-call prompts</a></li>
+<li><a href='#apps'>Apps, packages and untrusted holders</a></li>
+<li><a href='#ui'>UI mockups</a></li>
+<li><a href='#iface'>Interface changes, object by object</a></li>
+<li><a href='#migrate'>Migration plan</a></li>
+<li><a href='#risks'>Risks and open questions</a></li>
+<li><a href='#evidence'>Evidence and what was not verified</a></li>
+</ol></nav>
+
+<h2 id='today'>1. What the code does today</h2>
+<p>The facts below come from a read-only survey of the sources. They show where a mode could be <b>granted</b>, <b>delegated</b>, <b>presented</b> and <b>enforced</b>.</p>
+<table>
+<tr><th>Concern</th><th>Today</th><th>Where</th></tr>
+<tr><td>Decision entry</td><td><code>requestPermission</code> runs <code>authorizeRequest</code>, then <code>decide</code>, then replies with outcome + receipt. A thrown error becomes <code>deny</code> with source <code>'unavailable'</code>. That is the only place this source is produced.</td><td><span class='cite'>permission-broker.ts:523-535</span></td></tr>
+<tr><td>Who may present evidence</td><td>Only a capability's <i>owner</i> may forward another caller. A non-owner has its <code>callerId</code> forced to itself, and its <code>preapproved</code> flags and <code>physicalPaths</code> are stripped.</td><td><span class='cite'>permission-broker.ts:659-694, :673</span></td></tr>
+<tr><td>Decision order (shell)</td><td>Standing verdict → deny rule / protected paths → allow rule, session grant or preapproved (local, trusted project only) → <code>autoVerdict</code> → <code>ask()</code>.</td><td><span class='cite'>permission-broker.ts:725-851</span></td></tr>
+<tr><td>The only “modes”</td><td>(a) Global <code>PromptMode</code> <code>ask|allow|deny</code>: one value per instance, set only by SettingsManager. (b) Per-project <code>AutonomyLevel</code> <code>ask|read|edit|full</code> and <code>trusted</code>. (c) The workspace access-mode ceiling.</td><td><span class='cite'>permission-broker.ts:98, :294, :511-521</span><br><span class='cite'>external-project-registry.ts:88, :154, :159</span><br><span class='cite'>permission-broker.ts:277</span></td></tr>
+<tr><td>Effective level</td><td><code>minAutonomy(project.autonomy, ceilingFor(accessMode))</code>. This is already a two-term meet, and a grant would become a third term.</td><td><span class='cite'>permission-broker.ts:997</span></td></tr>
+<tr><td>Unattended prompt mode</td><td><code>deny</code> denies; <code>allow</code> accepts non-outward, non-clipboard requests. Both are recorded as source <code>'policy'</code>, so they cannot be told apart from a rule.</td><td><span class='cite'>permission-broker.ts:1330, :1353-1359</span></td></tr>
+<tr><td>Who the broker judges</td><td>The end caller's registered <b>name</b> plus its workspace access mode. Rules and session grants key on the caller name, so two chats whose agents share a type share their rules.</td><td><span class='cite'>permission-broker.ts:1815-1840, :1682-1706</span></td></tr>
+<tr><td>Closest analogue to a delegated mode</td><td><code>accept_session</code> (“Allow for this task”) pushes a <code>sessionGrant</code> keyed by caller name + taskId + callerId, with roots and an expiry.</td><td><span class='cite'>permission-broker.ts:1587-1625, :1682-1706</span></td></tr>
+<tr><td>Receipt</td><td><code>{authority, callerId, taskId, operation, resource, decision, source: asked ? 'user' : 'policy', reason, project}</code>. Nothing records <i>which</i> standing authority allowed a request.</td><td><span class='cite'>permission-broker.ts:1776-1799</span>, <span class='cite'>src/core/permission-outcome.ts</span></td></tr>
+<tr><td>Caller verification</td><td><code>isBuiltInCaller(callerId, names)</code> checks name and built-in. <code>capabilityCaller(msg)</code> recovers <code>{callerId, taskId}</code> from trusted intermediaries (JobManager invocation context, AgentAbject task status).</td><td><span class='cite'>src/core/abject.ts:626-632, :1149</span></td></tr>
+<tr><td>Chat creation</td><td><code>ChatManager.spawnChatFor</code> spawns a Chat with typeId <code>peer/workspace/chat/conversationId</code> through Factory. It passes no mode or grant.</td><td><span class='cite'>chat-manager.ts:765-799, :603-604</span></td></tr>
+<tr><td>Chat → tools</td><td>A Chat never calls ShellExecutor or HostFileSystem. It hands work to GoalManager and AgentAbject <code>startTask</code>, whose payload has no permission field. A tool sees only the agent/job <code>callerId</code> + <code>taskId</code>, never the chat.</td><td><span class='cite'>chat.ts:2119, :2849</span><br><span class='cite'>agent-abject.ts:2207-2232</span></td></tr>
+<tr><td>Tools → broker</td><td>ShellExecutor and HostFileSystem forward <code>callerId</code>, <code>taskId</code> and <code>preapproved</code>. Each accepts a one-time, first-sender-wins <code>setPermissionsAuthority</code> latch, which PermissionBroker claims during its own startup. Boot spawns it right after the capabilities for that reason.</td><td><span class='cite'>shell-executor.ts:365-368, :625-640</span><br><span class='cite'>host-filesystem.ts:502-505, :832-837</span><br><span class='cite'>permission-broker.ts:454-468</span>, <span class='cite'>server/boot.ts:832-836</span></td></tr>
+<tr><td>Trust and autonomy authorities</td><td>Only ExternalProjectBrowser, GlobalSettings, PermissionBroker and CliServer may change a project's trust or autonomy. <code>ALWAYS_PROTECTED</code> = <code>.git/ .env node_modules/ .ssh/</code>.</td><td><span class='cite'>external-project-registry.ts:116, :173, :590-624</span></td></tr>
+<tr><td>Approval dialog</td><td><code>askPerson</code> → DialogBroker. GlobalSettings presents the <code>'options'</code> permission dialog, WidgetManager presents confirm/prompt, and CliServer is the responder. Presenters are sealed at boot.</td><td><span class='cite'>permission-broker.ts:1496-1501</span><br><span class='cite'>server/ui-layer.ts:328, :425</span><br><span class='cite'>server/boot.ts:903-904</span></td></tr>
+</table>
+<div class='callout warn'><b>Why it is annoying.</b> The person cannot say “this chat may edit the project but must ask before running commands” or “this background chat must never interrupt me”. The only levers are global, per project, or a per-call answer, and a per-call answer is remembered either by agent <i>name</i> (too wide) or by task (too short).</div>
+
+<h2 id='others'>2. What Claude Code and Codex do</h2>
+<p>These were read from their current official documentation during this goal: Claude Code <i>permission-modes</i> and <i>permissions</i> pages; Codex <i>agent approvals &amp; security</i> and <i>config basics</i>.</p>
+<h3>Claude Code: one session mode plus rules</h3>
+<table>
+<tr><th>Mode</th><th>Runs without asking</th><th>Otherwise</th></tr>
+<tr><td><code>default</code> (“Manual”)</td><td>Reads in working dirs, a read-only Bash allowlist</td><td>Prompts for edits, most Bash, web, MCP</td></tr>
+<tr><td><code>acceptEdits</code></td><td>Reads, file edits, common fs commands</td><td>Prompts for other shell, network</td></tr>
+<tr><td><code>plan</code></td><td>Reads and exploration</td><td>No source edits; the plan is approved before execution</td></tr>
+<tr><td><code>auto</code></td><td>Everything, reviewed by a classifier model</td><td>The classifier blocks risky or misaligned actions and falls back to prompting</td></tr>
+<tr><td><code>dontAsk</code></td><td>Only pre-approved allow rules</td><td>Auto-<b>denies</b> anything that would prompt</td></tr>
+<tr><td><code>bypassPermissions</code></td><td>Everything, including protected paths</td><td>Critical-path <code>rm</code> is still refused. Requires a warning to be accepted and can be disabled by admins.</td></tr>
+</table>
+<p>Rules (<code>allow / ask / deny</code>, with deny evaluated first) sit beside the mode. Mid-session the mode is switched with Shift+Tab or a mode selector. <code>disableBypassPermissionsMode</code> and <code>disableAutoMode</code> let a higher settings layer forbid the dangerous values.</p>
+<h3>Codex: two orthogonal axes</h3>
+<table>
+<tr><th>Axis</th><th>Values</th></tr>
+<tr><td>Sandbox (what is technically possible)</td><td><code>read-only</code> · <code>workspace-write</code> (network off by default; <code>.git .agents .codex .aws</code> stay read-only) · <code>danger-full-access</code></td></tr>
+<tr><td>Approval policy (when to stop and ask)</td><td><code>on-request</code> · <code>never</code> (anything outside the sandbox fails) · <code>granular</code> (per prompt category). <code>untrusted</code> is <b>retired</b>.</td></tr>
+</table>
+<p>Managed <code>allowed_approval_policies</code> forbids values from above. An <code>approvals_reviewer = auto_review</code> lets a reviewer agent stand in for the person, failing closed.</p>
+<h3>What this design takes from them</h3>
+<ul>
+<li><b>Two axes, like Codex.</b> <i>Reach</i> is how far a holder may go unasked. <i>Beyond</i> is what happens past it. Every Claude Code mode is a point on those two axes, so presets can carry Claude-style names.</li>
+<li><b>The issuer can cap the dangerous values</b>, like <code>disableBypassPermissionsMode</code> and <code>allowed_approval_policies</code>. Here the cap is the grant's ceiling, and it narrows on every delegation.</li>
+<li><b>An unconditional floor</b> that no mode crosses: protected paths, dangerous commands, deny rules, the workspace access ceiling. Abject already has every piece (<span class='cite'>external-project-registry.ts:173</span>, <code>autoVerdict</code>, <span class='cite'>permission-broker.ts:277</span>).</li>
+<li><b>Mode names churn</b> (Codex retired <code>untrusted</code>). Tools therefore never interpret modes. They present a grant id, and the broker alone resolves it, so presets can be renamed without touching a tool.</li>
+</ul>
+
+<h2 id='model'>3. The proposal: modes, grants and the chain</h2>
+<h3>3.1 A mode is two values</h3>
+<table>
+<tr><th>Axis</th><th>Values (weakest → strongest)</th><th>Meaning</th></tr>
+<tr><td><b>reach</b></td><td><code>ask</code> &lt; <code>read</code> &lt; <code>edit</code> &lt; <code>full</code></td><td>The existing <code>AutonomyLevel</code> (<span class='cite'>external-project-registry.ts:88</span>) reused. It is what the holder's tools may do without asking, inside the resources the grant covers.</td></tr>
+<tr><td><b>beyond</b></td><td><code>deny</code> &lt; <code>ask</code> &lt; <code>allow</code></td><td>What happens to a request past reach. <code>deny</code> never interrupts the person. <code>ask</code> raises the dialog. <code>allow</code> exists only for Full access.</td></tr>
+<tr><td><b>readOnly</b></td><td><code>true</code> &lt; <code>false</code></td><td>A Plan flag: writes are refused before rules are consulted. This reuses the existing read-only step refusal (<span class='cite'>permission-broker.ts:729-730</span>).</td></tr>
+</table>
+<p><code>beyond = ask</code> counts as stronger than <code>deny</code> because asking can obtain more. A parent that said “never interrupt the person” must not have a child that interrupts.</p>
+
+<h3>3.2 Presets: what the person sees</h3>
+<table>
+<tr><th>Preset</th><th>reach</th><th>beyond</th><th>readOnly</th><th>Claude Code</th><th>Codex</th></tr>
+<tr><td><span class='pill p-plan'>Plan</span></td><td>read</td><td>ask</td><td>yes</td><td><code>plan</code></td><td><code>read-only</code> + <code>on-request</code></td></tr>
+<tr><td><span class='pill p-man'>Manual</span></td><td>read</td><td>ask</td><td>no</td><td><code>default</code> (Manual)</td><td><code>read-only</code> + <code>on-request</code></td></tr>
+<tr><td><span class='pill p-edit'>Accept edits</span></td><td>edit</td><td>ask</td><td>no</td><td><code>acceptEdits</code></td><td><code>workspace-write</code> + <code>on-request</code>, commands asked</td></tr>
+<tr><td><span class='pill p-auto'>Auto</span></td><td>full</td><td>ask</td><td>no</td><td><code>auto</code> (Abject's <code>autoVerdict</code> plays the classifier's role)</td><td>Auto preset: <code>workspace-write</code> + <code>on-request</code></td></tr>
+<tr><td><span class='pill p-un'>Unattended</span></td><td>any (chosen)</td><td>deny</td><td>no</td><td><code>dontAsk</code></td><td><code>approval_policy = never</code></td></tr>
+<tr><td><span class='pill p-full'>Full access</span></td><td>full</td><td>allow</td><td>no</td><td><code>bypassPermissions</code> (floors still hold)</td><td><code>danger-full-access</code> + <code>never</code></td></tr>
+</table>
+<p><b>Ask every time</b> (reach <code>ask</code>, beyond <code>ask</code>) stays available as the strictest setting. It is today's behaviour, and it is what a grant-less caller gets during migration.</p>
+<p>“Full” reach still applies only inside the project root and its <code>autoVerdict</code>. Leaving the project, outward network, protected paths and dangerous commands go to <i>beyond</i>, or to the floor.</p>
+
+<h3>3.3 A grant (the token)</h3>
+<p>A grant is a record that <b>only PermissionBroker holds</b>. Other objects see an opaque id such as <code>g-7f3a…</code>. The id is a <b>bound handle, not a bearer secret</b>: it is honoured only when the presenter is its holder. A leaked id is therefore worthless, which fits how <code>authorizeRequest</code> already distrusts caller-supplied evidence (<span class='cite'>permission-broker.ts:673</span>).</p>
+<pre>interface ModeGrant {
+  id: string;                    // 'g-…', minted by PermissionBroker
+  parent?: string;               // grant it was derived from; absent for a root grant
+  holder: AbjectId;              // the only object that may present or derive it
+  holderLabel: string;           // e.g. 'Chat “Fix the build”', for receipts and UI
+  taskId?: string;               // set for per-task grants; must match capabilityCaller's taskId
+  workspaceId: string;           // grants never cross workspaces or peers
+  mode: { reach: AutonomyLevel; beyond: 'deny'|'ask'|'allow'; readOnly: boolean };
+  ceiling: { reach: AutonomyLevel; beyond: 'deny'|'ask'|'allow' }; // highest mode the holder may switch itself to
+  types: Array&lt;'shell'|'directory'|'clipboard'|'outward'&gt;;          // request types it covers
+  roots?: string[];              // optional path scope (project roots); absent = the project's root
+  mayDerive: number;             // remaining delegation depth; 0 = may not pass it on
+  maySetMode: boolean;           // holder may change its own mode, up to ceiling
+  expiresAt?: number;            // never later than the parent's
+  revoked?: { at: number; by: string; reason: string };
+}</pre>
+
+<h3>3.4 The chain</h3>
+<div class='chain'>
+<div class='node'><b>Person</b>GlobalSettings / CliServer</div><span class='arrow'>→</span>
+<div class='node'><b>Workspace root grant</b>held by ChatManager · ceiling Auto</div><span class='arrow'>→</span>
+<div class='node'><b>Chat grant</b>held by the Chat · Accept edits</div><span class='arrow'>→</span>
+<div class='node'><b>Task grant</b>bound to AgentAbject + taskId</div><span class='arrow'>→</span>
+<div class='node'><b>Tool request</b>ShellExecutor / HostFileSystem forward <code>grantId</code></div><span class='arrow'>→</span>
+<div class='node'><b>PermissionBroker</b>resolves → decision + receipt</div>
+</div>
+<ol>
+<li><b>Root grant.</b> The person sets it in the workspace grant editor (GlobalSettings) or through <code>abject</code> (CliServer). These are the same authorities that already write settings (<span class='cite'>permission-broker.ts:511-521</span>). The broker mints <code>grantMode({holder: ChatManager of workspace W, mode, ceiling, mayDerive: 3, maySetMode: true})</code>.</li>
+<li><b>Chat grant.</b> In <code>spawnChatFor</code> (<span class='cite'>chat-manager.ts:765</span>), ChatManager calls <code>deriveGrant({from: root, holder: chatId, mode: workspaceDefault})</code> and hands the id to the Chat at spawn. A forked conversation (<span class='cite'>chat-manager.ts:421</span>) derives from the source chat's grant, never from the root, so a fork cannot regain anything the original had lost.</li>
+<li><b>Task grant.</b> When the Chat starts work it calls <code>deriveGrant({from: chatGrant, holder: AgentAbject, taskId})</code> and passes the new id as a new <code>grantId</code> field of <code>startTask</code> (<span class='cite'>agent-abject.ts:2207</span>), or of the goal it creates (<span class='cite'>chat.ts:2119</span>). GoalManager copies it onto every task it dispatches.</li>
+<li><b>Jobs.</b> JobManager records <code>grantId</code> in the invocation context that <code>capabilityCaller</code> already reads (<span class='cite'>abject.ts:1149</span>), so code in a <code>submit_job</code> inherits its task's grant without seeing it.</li>
+<li><b>Tools.</b> ShellExecutor and HostFileSystem take <code>grantId</code> from <code>capabilityCaller</code>'s result and forward it in <code>requestPermission</code> (<span class='cite'>shell-executor.ts:625-640</span>, <span class='cite'>host-filesystem.ts:832-837</span>). They do not interpret it.</li>
+</ol>
+
+<h2 id='rules'>4. Grant and attenuation rules</h2>
+<p>These are the invariants PermissionBroker enforces in <code>deriveGrant</code> and checks in <code>checkInvariants()</code>, following the project's design-by-contract convention.</p>
+<ol>
+<li><b>Only the broker mints.</b> Root grants come only from the settings authorities (GlobalSettings, CliServer), checked with <code>isBuiltInCaller</code>. No other object constructs a grant.</li>
+<li><b>Only the holder derives.</b> <code>deriveGrant</code> requires <code>routing.from === parent.holder</code>, or for a task grant the provenance <code>capabilityCaller</code> recovers. A derived grant names a new holder.</li>
+<li><b>Nothing is gained by delegation.</b> For a child <i>c</i> of parent <i>p</i>: <code>c.mode ≤ p.ceiling</code> and <code>c.ceiling ≤ p.ceiling</code> on both axes; <code>c.mode.readOnly ≥ p.mode.readOnly</code>; <code>c.types ⊆ p.types</code>; <code>c.roots ⊆ p.roots</code>; <code>c.mayDerive &lt; p.mayDerive</code>; <code>c.maySetMode ⇒ p.maySetMode</code>; <code>c.expiresAt ≤ p.expiresAt</code>; same workspace.</li>
+<li><b>Effective mode is the meet of the chain, evaluated live.</b> <code>effective(g) = meet(g.mode, effective(g.parent))</code>. Lowering a parent therefore lowers every descendant at once, and raising a parent never raises a child above the child's own stored mode.</li>
+<li><b>Floors are not in the token.</b> No grant, however strong, auto-allows a write to <code>ALWAYS_PROTECTED</code> or a project's <code>protectedPaths</code>, a dangerous or opaque command, a request covered by a deny rule, or anything past <code>ceilingFor(accessMode)</code> or by an exposed caller (<span class='cite'>permission-broker.ts:965-968, :997</span>). Those requests still ask or deny.</li>
+<li><b>Project autonomy still caps.</b> For project resources, reach is <code>min(effective.reach, project.autonomy, ceilingFor(accessMode))</code>. An untrusted project stays at <code>ask</code> whatever the chat says (<span class='cite'>external-project-registry.ts:529-538</span>). Trust remains a separate decision made by the person.</li>
+<li><b>Full access is never derivable unless the parent holds it.</b> The default workspace root ceiling is <b>Auto</b>, so Full access appears only when the person sets it on the root and confirms a warning, as Claude Code does for <code>bypassPermissions</code>.</li>
+<li><b>Grants are local.</b> They bind local AbjectIds and are never sent to peers. A shared or public workspace gets <code>ask</code> through its access ceiling regardless.</li>
+</ol>
+
+<h2 id='change'>5. Changing a mode, revocation and lifetime</h2>
+<h3>5.1 Changing a mode</h3>
+<p><code>setMode({grantId, mode})</code> succeeds when the sender is the holder, <code>maySetMode</code> is true and <code>mode ≤ ceiling</code>. The person changes a chat's mode through the mode picker in the chat's composer, beside the message box. The Chat window sends the request on the chat's own grant, and the change is recorded as a person's decision. An agent may <i>lower</i> its task grant at any time; dropping to Plan while it investigates is one example. It may raise its grant only through a person's answer in a dialog.</p>
+<h3>5.2 Revocation</h3>
+<ul>
+<li><code>revokeGrant({grantId, reason})</code> may be sent by the holder of the grant or of any ancestor, or by a settings authority. Because effective mode is computed through the chain, revoking a node makes every descendant inert at once, without walking the tree.</li>
+<li>A request presenting a revoked or expired grant is <b>denied</b> with reason <code>grant revoked</code>. It does not silently fall back to a weaker grant, so stopping a chat actually stops its tasks.</li>
+<li>The approval dialog offers <b>Deny and stop this task</b>, which revokes the task grant.</li>
+</ul>
+<h3>5.3 Lifetime and persistence</h3>
+<table>
+<tr><th>Grant</th><th>Lives until</th><th>Persisted</th></tr>
+<tr><td>Workspace root</td><td>The person changes it</td><td>Yes, in Storage beside rules (<span class='cite'>permission-broker.ts ~:1280-1300</span>)</td></tr>
+<tr><td>Chat</td><td>The conversation is deleted. It is re-bound to the new AbjectId when ChatManager lazily respawns the chat (<span class='cite'>chat-manager.ts:344-346</span>).</td><td>Yes, keyed by conversationId, since AbjectIds are ephemeral</td></tr>
+<tr><td>Task</td><td>The task's <code>taskResult</code>, or its <code>expiresAt</code></td><td>No</td></tr>
+</table>
+
+<h2 id='resolve'>6. How a tool presents a grant and how the broker decides</h2>
+<h3>6.1 Presenting</h3>
+<pre>// ShellExecutor.startProcess — the only change is one forwarded field
+const { callerId, taskId, grantId } = await this.capabilityCaller(msg);
+await this.request(request(this.id, broker, 'requestPermission', {
+  type: 'shell', resource, callerId, taskId, grantId, preapproved, cwd, usesShell,
+}));</pre>
+<p>An explicit <code>grantId</code> in a payload from a non-owner is handled the way <code>authorizeRequest</code> already handles <code>preapproved</code>. It is only a hint, and the broker checks the binding itself.</p>
+<h3>6.2 Resolving: the new order inside <code>decide()</code></h3>
+<ol>
+<li><b>Authorize</b> as today (<span class='cite'>:659</span>).</li>
+<li><b>Find the grant.</b> If <code>grantId</code> is named: <code>holder === callerId</code>, and if it has a taskId, that must match. Otherwise deny with reason <code>grant not held by caller</code>. If none is named, use the most specific live grant bound to <code>(callerId, taskId)</code>, then to <code>callerId</code>. If there is none, use today's behaviour, which is the global prompt mode. Revoked or expired → deny.</li>
+<li><b>Floors</b>: step refusal and <code>readOnly</code>, deny rules, protected paths, access ceiling, exposure. These can only produce ask or deny.</li>
+<li><b>Within reach?</b> <code>reach = meet(effective(grant).reach, project.autonomy, ceilingFor(accessMode))</code>. If <code>autoVerdict</code> allows within that reach → <code>accept_once</code>, basis <code>grant</code>.</li>
+<li><b>Allow rules and session grants</b> as today. Under <code>beyond = deny</code> they still count, as in Claude Code's <code>dontAsk</code>; under <code>readOnly</code> they do not cover writes.</li>
+<li><b>Beyond</b>: <code>allow</code> → accept; <code>ask</code> → <code>ask()</code>, with the grant shown in the dialog; <code>deny</code> → deny, basis <code>grant</code>, without interrupting anyone. This replaces <code>unattendedDecision</code> (<span class='cite'>:1353-1359</span>) for callers that hold a grant.</li>
+</ol>
+<h3>6.3 Recording: the receipt says which grant decided</h3>
+<p><code>source</code> keeps its three values, so existing readers of <code>PermissionReceipt</code> do not break. Two fields are added: <code>basis</code>, which says what kind of authority decided, and <code>grant</code>, which says which one.</p>
+<pre>{
+  authority: 'PermissionBroker', callerId: 'AgentAbject…', taskId: 'task-…',
+  operation: 'write', resource: 'src/objects/chat.ts',
+  decision: 'accept_once',
+  source: 'policy',                    // unchanged meaning: nobody was asked
+  basis: 'grant',                      // NEW: 'grant' | 'rule' | 'session' | 'floor' | 'promptMode' | 'preapproved' | 'person'
+  grant: {                             // NEW: present whenever a grant took part
+    id: 'g-7f3a', mode: 'Accept edits',
+    chain: ['Workspace “Home” (ChatManager)', 'Chat “Fix the build”', 'AgentAbject task-…'],
+  },
+  reason: 'within reach edit (chat Accept edits ∧ project edit ∧ local)', project: 'Abject',
+}</pre>
+<p>This also fixes a risk the survey found: an unattended prompt-mode allow will read <code>basis: 'promptMode'</code> and is no longer indistinguishable from a rule.</p>
+
+<h2 id='prompts'>7. How this replaces per-call prompts</h2>
+<table>
+<tr><th>Situation</th><th>Today</th><th>With mode grants</th></tr>
+<tr><td>Agent edits files in a trusted project from a chat</td><td>A dialog per file, unless a name-keyed rule or a task session grant covers it</td><td>Chat in <span class='pill p-edit'>Accept edits</span>: no prompt, receipt names the chat grant</td></tr>
+<tr><td>Same agent runs <code>pnpm test</code></td><td>Dialog</td><td>Accept edits: dialog once. The dialog offers “Switch this chat to Auto”, after which in-project, non-dangerous commands run unasked.</td></tr>
+<tr><td>A background or scheduled chat needs something new</td><td>Dialog waits, or global prompt mode denies everything instance-wide</td><td>That chat alone is <span class='pill p-un'>Unattended</span>: denied quietly, with the reason on the receipt and the task told why</td></tr>
+<tr><td>“Allow for this task”</td><td>A session grant keyed by agent name + task</td><td>Kept, and it becomes a raise of the <i>task</i> grant, bounded by the chat's ceiling</td></tr>
+<tr><td>Two chats, same agent type</td><td>Share every name-keyed rule</td><td>Each chat's grant is separate; name-keyed “Always” rules still exist but are no longer the main tool</td></tr>
+<tr><td><code>git push</code>, writing <code>.env</code>, outside the project</td><td>Asks</td><td>Still asks, or denies under Unattended. These are floors.</td></tr>
+</table>
+
+<h2 id='apps'>8. Apps, packages and untrusted holders</h2>
+<ul>
+<li>A grant may be held by an untrusted object such as a ScriptableAbject, a script or WASM package, or an Organism. That is safe because holding confers nothing beyond what the grant says, and deriving can only narrow it. This is the main reason to use capabilities rather than <code>isBuiltInCaller</code> name lists.</li>
+<li>An app gets a grant only from the person, through a row in the workspace grant editor, or from a holder that may derive. The default for apps is <span class='pill p-man'>Manual</span> with ceiling Manual and <code>mayDerive: 0</code>.</li>
+<li>Minting, root grants, <code>setMode</code> above ceiling and resolution remain broker-only. The privileged calls (root grants) keep the project's trust rule: <code>isBuiltInCaller</code> against the settings authorities.</li>
+</ul>
+
+<h2 id='ui'>9. UI mockups</h2>
+<p>These are static HTML/CSS in the style of the Abject desktop. The grant editor and chain inspector are new tabs of GlobalSettings, because GlobalSettings already draws the permission dialog (<span class='cite'>server/ui-layer.ts:425</span>). The chat picker belongs to the Chat window, in its composer at the bottom, beside the message box.</p>
+
+<h3>9.1 Chat mode picker</h3>
+<div class='mock-wrap'>
+<div class='win' style='width:560px'>
+ <div class='title'><span class='sigil'></span>Chat — Fix the build<span class='tbtns'><span class='tb help'></span><span class='tb min'></span><span class='tb max'></span><span class='tb close'></span></span></div>
+ <div class='body'>
+  <div class='msg me'>The typecheck fails after the merge, can you fix it?</div>
+  <div class='msg'>Editing <code>src/objects/chat.ts</code> and <code>src/core/abject.ts</code>… done. Running <code>pnpm typecheck</code> needs your approval in this mode.</div>
+  <div style='margin:12px 0 0; width:350px; padding:10px; border:2px solid #26262b; background:#101115'>
+  <div class='muted' style='font-size:12px; font-weight:600; margin-bottom:6px'>Mode for this chat</div>
+  <div class='menu'>
+   <div class='it'><span class='pill p-plan'>Plan</span> <small>Reads only. Writes are refused, even by rules.</small></div>
+   <div class='it'><span class='pill p-man'>Manual</span> <small>Reads freely, asks for everything else.</small></div>
+   <div class='it sel'><span class='pill p-edit'>Accept edits</span> ✓ <small>Edits inside the project unasked. Asks for commands.</small></div>
+   <div class='it'><span class='pill p-auto'>Auto</span> <small>Safe commands and edits in the project unasked. Asks outside it.</small></div>
+   <div class='it'><span class='pill p-un'>Unattended</span> <small>Never interrupts you. Anything that would ask is refused.</small></div>
+   <div class='it dis'><span class='pill p-full'>Full access</span> <small>Above this workspace's ceiling (Auto). Change it in Settings → Grants.</small></div>
+  </div>
+  <div class='muted note'>Granted by: Workspace “Home” · ceiling Auto. Protected files and dangerous commands always ask.</div>
+  </div>
+  <div class='row'><span class='pill p-edit'>Accept edits ▾</span><div class='field' style='flex:1'>Message…</div><span class='btn primary'>Send</span></div>
+ </div>
+</div>
+</div>
+<p class='caption'>The mode pill sits in the composer at the bottom of the chat, left of the message box, so the mode is in view where you type and can be changed just before sending. Clicking it opens the picker upward, above the composer, as shown. The pill shows the chat's <i>effective</i> mode. If the workspace ceiling drops below it, the pill changes and shows “capped by workspace”. Options above the ceiling are disabled with the reason, never hidden. The same picker is available in the terminal (<code>/mode accept-edits</code> in <code>abject</code> chat), served through CliServer.</p>
+
+<h3>9.2 Workspace grant editor (Settings → Grants)</h3>
+<div class='mock-wrap'>
+<div class='win' style='width:100%'>
+ <div class='title'><span class='sigil'></span>Settings — Grants · Workspace “Home” (local)<span class='tbtns'><span class='tb help'></span><span class='tb min'></span><span class='tb max'></span><span class='tb close'></span></span></div>
+ <div class='body'>
+  <table>
+   <tr><th>Holder</th><th>Default mode for what it creates</th><th>Ceiling</th><th>Covers</th><th>May pass on</th><th>May change own mode</th><th></th></tr>
+   <tr><td>ChatManager <span class='muted'>(all chats)</span></td><td><span class='pill p-edit'>Accept edits</span></td><td><span class='pill p-auto'>Auto</span></td><td>shell · files · clipboard</td><td>3 levels</td><td>yes</td><td><span class='btn'>Edit</span></td></tr>
+   <tr><td>Scheduler <span class='muted'>(scheduled chats)</span></td><td><span class='pill p-un'>Unattended</span> · reach read</td><td><span class='pill p-un'>Unattended</span></td><td>files</td><td>1 level</td><td>no</td><td><span class='btn'>Edit</span></td></tr>
+   <tr><td>Package <code>tally-ts</code> <span class='tag warn'>untrusted code</span></td><td><span class='pill p-man'>Manual</span></td><td><span class='pill p-man'>Manual</span></td><td>files</td><td>no</td><td>no</td><td><span class='btn'>Edit</span></td></tr>
+   <tr><td><span class='muted'>Anything else</span></td><td colspan='5' class='muted'>No grant: today's behaviour (global prompt mode “ask”).</td><td><span class='btn'>Add holder…</span></td></tr>
+  </table>
+  <div class='optgrp'><div class='lbl'>Always enforced (cannot be granted away)</div>
+   Protected paths <code>.git/ .env node_modules/ .ssh/</code> + each project's list · dangerous and opaque commands · deny rules · untrusted projects stay at Ask · shared and public workspaces are capped at Ask.</div>
+  <div class='row'><span class='btn dis'>Allow Full access in this workspace…</span><span class='muted'>requires confirming a warning; off by default</span><span class='sp'></span><span class='btn'>Revoke all chat grants</span><span class='btn primary'>Save</span></div>
+ </div>
+</div>
+</div>
+<p class='caption'>Each row is a root grant whose holder is a built-in workspace object or a package. “Ceiling” is how high the holder and everything it creates may switch themselves. Lowering a ceiling takes effect immediately for every live chat and task under it (rule 4).</p>
+
+<h3>9.3 Grant chain inspector</h3>
+<div class='mock-wrap'>
+<div class='win' style='width:100%'>
+ <div class='title'><span class='sigil'></span>Settings — Grants · Inspect<span class='tbtns'><span class='tb help'></span><span class='tb min'></span><span class='tb max'></span><span class='tb close'></span></span></div>
+ <div class='body'>
+  <div class='tree'>
+   <div>▾ <b>g-01c2</b> Workspace “Home” → ChatManager · <span class='pill p-edit'>Accept edits</span> ceiling <span class='pill p-auto'>Auto</span> <span class='tag ok'>live</span></div>
+   <div class='l1'>▾ <b>g-7f3a</b> Chat “Fix the build” · <span class='pill p-auto'>Auto</span> (raised by you, 14:02) <span class='tag ok'>live</span> <span class='btn'>Revoke</span></div>
+   <div class='l2'>▸ <b>g-91de</b> AgentAbject task-…k2 · <span class='pill p-auto'>Auto</span> · 12 decisions <span class='tag ok'>live</span> <span class='btn'>Stop task</span></div>
+   <div class='l2'>▸ <b>g-3b07</b> AgentAbject task-…p8 · <span class='pill p-plan'>Plan</span> (lowered by agent) <span class='tag'>ended</span></div>
+   <div class='l1'>▾ <b>g-55aa</b> Chat “Draft release notes” · <span class='pill p-man'>Manual</span> <span class='tag ok'>live</span> <span class='btn'>Revoke</span></div>
+   <div class='l1'>▸ <b>g-c0f1</b> Chat “Old experiment” · <span class='tag bad'>revoked 13:40 by you</span></div>
+  </div>
+  <table>
+   <tr><th>Selected: g-91de</th><th>Stored</th><th>Effective</th><th>Limited by</th></tr>
+   <tr><td>reach</td><td>full</td><td>edit</td><td>project “Abject” autonomy = edit</td></tr>
+   <tr><td>beyond</td><td>ask</td><td>ask</td><td>—</td></tr>
+   <tr><td>types</td><td>shell, files</td><td>shell, files</td><td>chat grant</td></tr>
+   <tr><td>expires</td><td>at task end</td><td>at task end</td><td>—</td></tr>
+  </table>
+  <div class='muted'>Last decisions: ✓ write src/objects/chat.ts (grant) · ✓ write src/core/abject.ts (grant) · ? pnpm typecheck (asked you: allowed once) · ✗ write .env (floor: protected path)</div>
+ </div>
+</div>
+</div>
+<p class='caption'>The inspector answers “why could it do that?” and “why was it refused?”. Each node shows stored vs effective mode and the term of the meet that limited it, which can be the parent grant, project autonomy, workspace access or a floor. Revoking a node visibly ends its subtree.</p>
+
+<h3>9.4 Approval dialog that names its grant</h3>
+<div class='mock-wrap'>
+<div class='win' style='width:560px'>
+ <div class='title'><span class='sigil'></span>Permission needed<span class='tbtns'><span class='tb help'></span><span class='tb min'></span><span class='tb max'></span><span class='tb close'></span></span></div>
+ <div class='body'>
+  <div><b>AgentAbject</b> wants to run a command in <b>Abject</b>:</div>
+  <pre>pnpm typecheck</pre>
+  <div class='optgrp'><div class='lbl'>Asking because</div>Commands are past the reach of this chat's mode (<span class='pill p-edit'>Accept edits</span>: edits only).</div>
+  <div class='optgrp'><div class='lbl'>Authorized by</div>
+   Workspace “Home” <span class='muted'>(g-01c2, ceiling Auto)</span> → Chat “Fix the build” <span class='muted'>(g-7f3a)</span> → task-…k2 <span class='muted'>(g-91de)</span> <span class='btn'>Inspect</span></div>
+  <div class='optgrp'><div class='lbl'>Answer</div>
+   <div class='radio on'>Allow once</div>
+   <div class='radio'>Allow commands for this task</div>
+   <div class='radio'>Switch this chat to <span class='pill p-auto'>Auto</span> — safe commands in the project stop asking</div>
+   <div class='radio'>Always allow <code>pnpm typecheck</code> in Abject</div>
+  </div>
+  <div class='row'><span class='btn danger'>Deny and stop this task</span><span class='btn'>Deny</span><span class='sp'></span><span class='btn primary'>Allow</span></div>
+ </div>
+</div>
+</div>
+<p class='caption'>This is the existing GlobalSettings <code>'options'</code> dialog (<span class='cite'>permission-broker.ts:1530-1645</span>) with two new groups. <i>Authorized by</i> shows the chain. <i>Switch this chat to…</i> appears only when the target mode is within the chat's ceiling; above it, the option reads “Auto is above this workspace's ceiling” and links to Settings → Grants. The answer goes on the receipt as <code>source: 'user'</code>, <code>basis: 'person'</code>, with the grant attached. In a terminal, CliServer shows the same groups as numbered choices.</p>
+
+<h2 id='iface'>10. Interface changes, object by object</h2>
+<table>
+<tr><th>Object / file</th><th>Change</th></tr>
+<tr><td>PermissionBroker <span class='cite'>src/objects/permission-broker.ts</span></td><td>New methods <code>grantMode</code> (settings authorities only), <code>deriveGrant</code>, <code>setMode</code>, <code>revokeGrant</code>, <code>listGrants</code>, <code>describeGrant</code>, plus a <code>grantsChanged</code> event. Grants are stored and persisted beside rules. <code>requestPermission</code> accepts <code>grantId</code>. In <code>decide()</code>, <code>effectiveLevel</code> (:997) gains the grant term and <code>unattendedDecision</code> (:1353) is consulted only for grant-less callers. <code>record()</code> (:1776) writes <code>basis</code> and <code>grant</code>. New invariants for rule 3.</td></tr>
+<tr><td><span class='cite'>src/core/permission-outcome.ts</span></td><td><code>PermissionReceipt</code> gains optional <code>basis</code> and <code>grant</code>. <code>source</code> is unchanged.</td></tr>
+<tr><td>Abject base <span class='cite'>src/core/abject.ts:1149</span></td><td><code>capabilityCaller</code> also returns <code>grantId</code>, recovered from the same trusted intermediaries as <code>taskId</code>.</td></tr>
+<tr><td>ChatManager <span class='cite'>chat-manager.ts:765, :421</span></td><td>Holds the workspace root grant. Derives a chat grant in <code>spawnChatFor</code>, and from the source chat on fork. Persists the grant per conversationId.</td></tr>
+<tr><td>Chat <span class='cite'>chat.ts</span></td><td>Holds its grant. Gains <code>getMode</code> and <code>setMode</code> for its window and CliServer. Derives a task grant for each <code>startTask</code> and goal it creates.</td></tr>
+<tr><td>AgentAbject <span class='cite'>agent-abject.ts:2207</span>, GoalManager, JobManager</td><td>Accept and carry <code>grantId</code> through <code>startTask</code>, goal tasks and invocation context. A task may lower its grant with <code>setMode</code>.</td></tr>
+<tr><td>ShellExecutor, HostFileSystem, Terminal</td><td>Forward <code>grantId</code> from <code>capabilityCaller</code>. Nothing else changes.</td></tr>
+<tr><td>GlobalSettings, CliServer</td><td>Grants tab (editor + inspector), the extra dialog groups, and <code>/mode</code> in the terminal chat.</td></tr>
+<tr><td>SettingsManager</td><td>The global prompt mode becomes the default for grant-less callers. Its schema text says so.</td></tr>
+</table>
+
+<h2 id='migrate'>11. Migration plan</h2>
+<ol>
+<li><b>Receipts first.</b> Add <code>basis</code> to receipts and start recording <code>promptMode</code>, <code>rule</code>, <code>session</code> and <code>floor</code>. This changes no behaviour and makes the later steps observable.</li>
+<li><b>Grants in the broker.</b> Add the grant store, the attenuation invariants, and resolution in <code>decide()</code>. Test them with unit tests beside <span class='cite'>agent-system.permissions.test.ts</span>, including spoofing a grant id from a non-holder, deriving upward, and revoking an ancestor mid-task.</li>
+<li><b>Thread the id.</b> Route it through <code>capabilityCaller</code>, AgentAbject, GoalManager, JobManager and the tools. With no grant anywhere yet, behaviour is identical.</li>
+<li><b>ChatManager and Chat.</b> On first boot each workspace's root grant is created at <span class='pill p-man'>Manual</span> with ceiling <span class='pill p-auto'>Auto</span>, and existing chats get Manual, which matches today. Then ship the chat picker.</li>
+<li><b>Dialog and Settings UI.</b> Add the grant groups to the dialog, the Grants tab and terminal <code>/mode</code>.</li>
+<li><b>Later.</b> Packages declare a requested mode in <code>abject.json</code>, which the person approves into a grant row. A reviewer-agent mode like Codex <code>auto_review</code> could follow.</li>
+</ol>
+
+<h2 id='risks'>12. Risks and open questions</h2>
+<ul>
+<li><b>Holder identity across restarts.</b> AbjectIds are ephemeral, so chat grants are keyed by conversationId and re-bound when a chat respawns. The re-binding must accept only ChatManager's own spawn and never a claim from the new object.</li>
+<li><b>Task attribution.</b> Binding a task grant needs <code>capabilityCaller</code> to recover <code>taskId</code> reliably for every path. Any path where it cannot must resolve to <i>no grant</i>, which means today's behaviour, never to the chat's grant.</li>
+<li><b>First-sender-wins authority.</b> <code>setPermissionsAuthority</code> stays a latch (<span class='cite'>shell-executor.ts:365-368</span>). This design does not make it worse, but grants are only as sound as the broker holding that latch.</li>
+<li><b>Name-keyed rules remain.</b> “Always allow” rules still key on caller name (<span class='cite'>permission-broker.ts:1659-1767</span>). Open question: should new “Always” answers made from a chat become chat-grant rules instead?</li>
+<li><b>Goals spanning chats.</b> A goal started from chat A that later continues from chat B keeps A's task grants until they end. Should continuing re-derive from B?</li>
+<li><b>Outward (network) requests.</b> They already ask by ceiling (<span class='cite'>:965-968</span>). Proposal: grants cover <code>outward</code> only when listed in <code>types</code>, and the default workspace root does not list it.</li>
+</ul>
+
+<h2 id='evidence'>13. Evidence and what was not verified</h2>
+<ul>
+<li>Code facts come from a read-only survey of <code>116fbde</code>, plus focused reads during this write-up: <span class='cite'>server/boot.ts:832-836</span> (broker spawned after the capabilities), <span class='cite'>permission-broker.ts:454-468</span> (broker claims <code>setPermissionsAuthority</code> in its own startup), <span class='cite'>agent-abject.ts:2207-2232</span> (<code>startTask</code> payload has no permission field), and <span class='cite'>abject.ts:1149</span> (<code>capabilityCaller</code>).</li>
+<li>Claude Code and Codex behaviour comes from their official documentation, read during this goal (2026-11). Mode sets change; Codex's <code>untrusted</code> policy is already retired.</li>
+<li><b>Not verified:</b> the exact branch bodies of <code>callerContext</code>; Chat spawn payload fields beyond the manifest name and typeId; Terminal, Clipboard and HttpClient request payloads; whether every agent and job path lets <code>capabilityCaller</code> recover a <code>taskId</code>. Nothing in this document has been implemented or tested.</li>
+</ul>
+
+</main>
+</body>
+</html>
