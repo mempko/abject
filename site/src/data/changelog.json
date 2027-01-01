@@ -1,5 +1,24 @@
 [
   {
+    "version": "0.16.28",
+    "date": "2027-01-01",
+    "title": "v0.16.28",
+    "summary": "Release v0.16.28.",
+    "highlights": [
+      "docs: index new object utilities and permission-modes design proposal",
+      "feat(agents): wire pending-questions tracker into AgentAbject",
+      "feat(agents): wire provider-fault message healing and compaction circuit breaker",
+      "feat(agents): wire cache telemetry and lossless trace archives",
+      "docs(permissions): add permission modes design specification",
+      "feat(cli): add workspace snapshots and /undo restore commands",
+      "feat(agents): preserve draft slices, bound briefings, and detect repeated source reads",
+      "feat(dialog): add non-blocking openPrompt, pollDialog, and awaitDialog APIs",
+      "feat(agents): add prompt-diet compaction for SkillAgent",
+      "feat(llm): preserve Anthropic thinking blocks and return call cost telemetry"
+    ],
+    "fixes": []
+  },
+  {
     "version": "0.16.27",
     "date": "2026-12-27",
     "title": "Lighter Messaging, Sturdier Terminal",
